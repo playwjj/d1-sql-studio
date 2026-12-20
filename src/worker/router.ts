@@ -1,13 +1,18 @@
-import { Env, ApiResponse, JoinQueryRequest, CreateIndexRequest } from './types';
+import { Env, ApiResponse, JoinQueryRequest, CreateIndexRequest, AuthContext } from './types';
+import { ForbiddenError, requireAdmin, requireTableAccess, requireQueryPermission, requireSafeJoinSql, filterTables } from './permissions';
 import { D1Manager } from './db';
 import { createApiKey, listApiKeys, deleteApiKey, hasAnyApiKeys } from './apikeys';
-import { validateSQLStatement } from './security';
+import { validateSQLStatement, validateCreateTableStatement, ValidationError } from './security';
 import { safeJsonStringify } from './utils';
 
 export class Router {
   private dbManager: D1Manager;
 
-  constructor(private env: Env) {
+  /**
+   * @param auth - the caller; null only for GET /api/keys/status and for
+   *               first-time setup (POST /api/keys while no key exists)
+   */
+  constructor(private env: Env, private auth: AuthContext | null) {
     // Check if D1 database is bound
     if (!env.DB) {
       throw new Error('DATABASE_NOT_BOUND');
@@ -15,10 +20,17 @@ export class Router {
     this.dbManager = new D1Manager(env.DB);
   }
 
+  /** The authenticated caller; index.ts guarantees one on every route but the two above */
+  private get ctx(): AuthContext {
+    if (!this.auth) throw new ForbiddenError('Authentication required');
+    return this.auth;
+  }
+
   async route(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
+    const segment = (i: number) => decodeURIComponent(path.split('/')[i]);
 
     try {
       // API Key Management Routes
@@ -26,17 +38,22 @@ export class Router {
         return await this.checkKeysStatus();
       }
 
+      if (method === 'GET' && path === '/api/keys/me') {
+        return this.jsonResponse({ success: true, data: this.ctx });
+      }
+
       if (method === 'POST' && path === '/api/keys') {
         return await this.createKey(request);
       }
 
       if (method === 'GET' && path === '/api/keys') {
+        requireAdmin(this.ctx);
         return await this.listKeys();
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/keys\/[^/]+$/)) {
-        const name = decodeURIComponent(path.split('/')[3]);
-        return await this.deleteKey(name);
+        requireAdmin(this.ctx);
+        return await this.deleteKey(segment(3));
       }
 
       // Database Routes
@@ -45,7 +62,8 @@ export class Router {
       }
 
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/schema$/)) {
-        const tableName = path.split('/')[3];
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
         return await this.getTableSchema(tableName);
       }
 
@@ -58,16 +76,18 @@ export class Router {
       }
 
       if (method === 'POST' && path === '/api/tables') {
+        requireAdmin(this.ctx);
         return await this.createTable(request);
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/tables\/[^/]+$/)) {
-        const tableName = path.split('/')[3];
-        return await this.dropTable(tableName);
+        requireAdmin(this.ctx);
+        return await this.dropTable(segment(3));
       }
 
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/rows$/)) {
-        const tableName = path.split('/')[3];
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
         const field = url.searchParams.get('field');
         const value = url.searchParams.get('value');
 
@@ -87,93 +107,92 @@ export class Router {
       }
 
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/rows\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = parts[3];
-        const id = parts[5];
-        return await this.getRow(tableName, id);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
+        return await this.getRow(tableName, segment(5));
       }
 
       if (method === 'POST' && path.match(/^\/api\/tables\/[^/]+\/rows$/)) {
-        const tableName = path.split('/')[3];
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'write');
         return await this.insertRow(request, tableName);
       }
 
       if (method === 'PUT' && path.match(/^\/api\/tables\/[^/]+\/rows\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = parts[3];
-        const id = parts[5];
-        return await this.updateRow(request, tableName, id);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'write');
+        return await this.updateRow(request, tableName, segment(5));
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/tables\/[^/]+\/rows\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = parts[3];
-        const id = parts[5];
-        return await this.deleteRow(tableName, id);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'write');
+        return await this.deleteRow(tableName, segment(5));
       }
 
-      // Table schema modification routes
+      // Table schema modification routes (admin only)
       if (method === 'POST' && path.match(/^\/api\/tables\/[^/]+\/columns$/)) {
-        const tableName = decodeURIComponent(path.split('/')[3]);
-        return await this.addColumn(request, tableName);
+        requireAdmin(this.ctx);
+        return await this.addColumn(request, segment(3));
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/tables\/[^/]+\/columns\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = decodeURIComponent(parts[3]);
-        const columnName = decodeURIComponent(parts[5]);
-        return await this.dropColumn(tableName, columnName);
+        requireAdmin(this.ctx);
+        return await this.dropColumn(segment(3), segment(5));
       }
 
       if (method === 'PUT' && path.match(/^\/api\/tables\/[^/]+\/columns\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = decodeURIComponent(parts[3]);
-        const oldColumnName = decodeURIComponent(parts[5]);
-        return await this.renameColumn(request, tableName, oldColumnName);
+        requireAdmin(this.ctx);
+        return await this.renameColumn(request, segment(3), segment(5));
       }
 
       if (method === 'PUT' && path.match(/^\/api\/tables\/[^/]+\/rename$/)) {
-        const tableName = decodeURIComponent(path.split('/')[3]);
-        return await this.renameTable(request, tableName);
+        requireAdmin(this.ctx);
+        return await this.renameTable(request, segment(3));
       }
 
       // Index management routes
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/indexes$/)) {
-        const tableName = decodeURIComponent(path.split('/')[3]);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
         return await this.listIndexes(tableName);
       }
 
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/indexes\/[^/]+\/columns$/)) {
-        const parts = path.split('/');
-        const indexName = decodeURIComponent(parts[5]);
-        return await this.getIndexColumns(indexName);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
+        return await this.getIndexColumns(tableName, segment(5));
       }
 
       if (method === 'POST' && path.match(/^\/api\/tables\/[^/]+\/indexes$/)) {
-        const tableName = decodeURIComponent(path.split('/')[3]);
-        return await this.createIndex(request, tableName);
+        requireAdmin(this.ctx);
+        return await this.createIndex(request, segment(3));
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/tables\/[^/]+\/indexes\/[^/]+$/)) {
-        const parts = path.split('/');
-        const indexName = decodeURIComponent(parts[5]);
-        return await this.dropIndex(indexName);
+        requireAdmin(this.ctx);
+        return await this.dropIndex(segment(5));
       }
 
       return this.jsonResponse({ success: false, error: 'Not found' }, 404);
     } catch (error: any) {
-      return this.jsonResponse({ success: false, error: error.message }, 500);
+      // Bad client input (validation failures, malformed JSON bodies) is a 400,
+      // a valid key without the needed permission a 403
+      const status = error instanceof ForbiddenError ? 403
+        : error instanceof ValidationError || error instanceof SyntaxError ? 400
+        : 500;
+      return this.jsonResponse({ success: false, error: error.message }, status);
     }
   }
 
   private async listTables(): Promise<Response> {
     const tables = await this.dbManager.listTables();
-    return this.jsonResponse({ success: true, data: tables }, 200, { cacheable: true });
+    return this.jsonResponse({ success: true, data: filterTables(this.ctx, tables) });
   }
 
   private async getTableSchema(tableName: string): Promise<Response> {
     const schema = await this.dbManager.getTableSchema(tableName);
-    return this.jsonResponse({ success: true, data: schema }, 200, { cacheable: true });
+    return this.jsonResponse({ success: true, data: schema });
   }
 
   private async executeQuery(request: Request): Promise<Response> {
@@ -183,6 +202,7 @@ export class Router {
     // and index management (CREATE INDEX, DROP INDEX)
     // Still blocks dangerous schema changes (CREATE TABLE, DROP TABLE, ALTER, TRUNCATE)
     validateSQLStatement(body.sql);
+    requireQueryPermission(this.ctx, body.sql);
 
     const d1Result = await this.dbManager.executeQuery(body.sql, body.params);
     return this.jsonResponse({
@@ -195,76 +215,31 @@ export class Router {
   private async executeJoinQuery(request: Request): Promise<Response> {
     const body = await request.json<JoinQueryRequest>();
 
-    // Execute the structured join query
-    const result = await this.dbManager.executeJoinQuery(body);
+    // Every table named in the join must be readable by this key; the SQL the
+    // join builds is checked before it runs (see requireSafeJoinSql)
+    const ctx = this.ctx;
+    requireTableAccess(ctx, body?.baseTable ?? '', 'read');
+    for (const join of Array.isArray(body?.joins) ? body.joins : []) {
+      requireTableAccess(ctx, join?.table ?? '', 'read');
+    }
+
+    const result = await this.dbManager.executeJoinQuery(body, sql => requireSafeJoinSql(ctx, sql));
     return this.jsonResponse({ success: true, data: result });
   }
 
   private async createTable(request: Request): Promise<Response> {
     const body = await request.json<{ sql: string }>();
 
-    // SECURITY: Validate CREATE TABLE statement
-    if (!body.sql || typeof body.sql !== 'string') {
-      return this.jsonResponse({ success: false, error: 'Invalid SQL: must be a non-empty string' }, 400);
-    }
-
-    const trimmed = body.sql.trim().toUpperCase();
-
-    // Only allow CREATE TABLE statements
-    if (!trimmed.startsWith('CREATE TABLE')) {
-      return this.jsonResponse({ success: false, error: 'Only CREATE TABLE statements are allowed' }, 400);
-    }
-
-    // Check for multiple statements (semicolons outside of quoted strings)
-    const statements = body.sql.split(';').filter(s => s.trim());
-    if (statements.length > 1) {
-      return this.jsonResponse({ success: false, error: 'Multiple SQL statements not allowed' }, 400);
-    }
-
-    // Remove quoted identifiers and string literals to check for dangerous patterns
-    // This allows keywords like "update", "delete" when used as properly quoted column names
-    let sqlWithoutQuotedContent = body.sql
-      .replace(/"[^"]*"/g, '""')  // Remove double-quoted identifiers
-      .replace(/'[^']*'/g, "''")  // Remove single-quoted string literals
-      .replace(/`[^`]*`/g, '``')  // Remove backtick-quoted identifiers
-      .toUpperCase();
-
-    // Remove foreign key constraint clauses (ON DELETE/UPDATE) before checking for dangerous keywords
-    // These are legitimate parts of FOREIGN KEY syntax, not dangerous SQL commands
-    sqlWithoutQuotedContent = sqlWithoutQuotedContent
-      .replace(/\bON\s+DELETE\s+(CASCADE|RESTRICT|SET\s+NULL|SET\s+DEFAULT|NO\s+ACTION)/g, '')
-      .replace(/\bON\s+UPDATE\s+(CASCADE|RESTRICT|SET\s+NULL|SET\s+DEFAULT|NO\s+ACTION)/g, '');
-
-    // Check for dangerous keywords that shouldn't appear outside of quoted identifiers
-    // These indicate actual SQL operations, not column names
-    const dangerousInCreateTable = ['DROP', 'DELETE', 'INSERT', 'UPDATE', 'EXEC', 'EXECUTE', 'ALTER', 'ATTACH', 'DETACH'];
-    for (const keyword of dangerousInCreateTable) {
-      // Use word boundary regex to match whole words only
-      const keywordPattern = new RegExp(`\\b${keyword}\\b`);
-      if (keywordPattern.test(sqlWithoutQuotedContent)) {
-        return this.jsonResponse({ success: false, error: `CREATE TABLE statement cannot contain SQL command: ${keyword}` }, 400);
-      }
-    }
-
-    // Check for SQL injection patterns
-    if (/--/.test(body.sql) || /\/\*/.test(body.sql)) {
-      return this.jsonResponse({ success: false, error: 'SQL comments are not allowed in CREATE TABLE statements' }, 400);
-    }
+    // SECURITY: only a single CREATE TABLE statement is accepted
+    validateCreateTableStatement(body.sql);
 
     const result = await this.dbManager.createTable(body.sql);
-
-    // Invalidate tables cache after creating table
-    this.dbManager.invalidateTablesCache();
 
     return this.jsonResponse({ success: true, data: result });
   }
 
   private async dropTable(tableName: string): Promise<Response> {
     const result = await this.dbManager.dropTable(tableName);
-
-    // Invalidate both schema and tables cache after dropping table
-    this.dbManager.invalidateSchemaCache(tableName);
-    this.dbManager.invalidateTablesCache();
 
     return this.jsonResponse({ success: true, data: result });
   }
@@ -327,19 +302,23 @@ export class Router {
   }
 
   private async createKey(request: Request): Promise<Response> {
-    const body = await request.json<{ name: string; description?: string }>();
+    const body = await request.json<{ name: string; description?: string; role?: unknown; tables?: unknown }>();
 
-    // Check if this is first-time setup (no authentication header)
-    const authHeader = request.headers.get('Authorization');
-    if (!authHeader) {
-      // Only allow if no keys exist yet
-      const hasKeys = await hasAnyApiKeys(this.env);
-      if (hasKeys) {
-        return this.jsonResponse({ success: false, error: 'Unauthorized' }, 401);
-      }
+    // index.ts lets this through without a key only for first-time setup;
+    // otherwise an admin key is required
+    if (this.auth) {
+      requireAdmin(this.auth);
     }
 
-    const keyData = await createApiKey(this.env, body.name, body.description);
+    if (!body?.name || typeof body.name !== 'string' || !body.name.trim()) {
+      return this.jsonResponse({ success: false, error: 'Key name is required' }, 400);
+    }
+
+    // The first key is always an admin key, whatever was asked for
+    const role = this.auth ? body.role : 'admin';
+    const tables = this.auth ? body.tables : null;
+
+    const keyData = await createApiKey(this.env, body.name, body.description, role, tables);
     return this.jsonResponse({ success: true, data: keyData });
   }
 
@@ -363,17 +342,11 @@ export class Router {
 
     const result = await this.dbManager.addColumn(tableName, body.columnName, body.columnType, body.constraints);
 
-    // Invalidate schema cache after modifying table structure
-    this.dbManager.invalidateSchemaCache(tableName);
-
     return this.jsonResponse({ success: true, data: result });
   }
 
   private async dropColumn(tableName: string, columnName: string): Promise<Response> {
     const result = await this.dbManager.dropColumn(tableName, columnName);
-
-    // Invalidate schema cache after modifying table structure
-    this.dbManager.invalidateSchemaCache(tableName);
 
     return this.jsonResponse({ success: true, data: result });
   }
@@ -386,9 +359,6 @@ export class Router {
     }
 
     const result = await this.dbManager.renameColumn(tableName, oldColumnName, body.newColumnName);
-
-    // Invalidate schema cache after modifying table structure
-    this.dbManager.invalidateSchemaCache(tableName);
 
     return this.jsonResponse({ success: true, data: result });
   }
@@ -407,10 +377,16 @@ export class Router {
   // Index management methods
   private async listIndexes(tableName: string): Promise<Response> {
     const indexes = await this.dbManager.listIndexes(tableName);
-    return this.jsonResponse({ success: true, data: indexes }, 200, { cacheable: true });
+    return this.jsonResponse({ success: true, data: indexes });
   }
 
-  private async getIndexColumns(indexName: string): Promise<Response> {
+  private async getIndexColumns(tableName: string, indexName: string): Promise<Response> {
+    // The index must belong to the table in the path, so access to one table
+    // cannot be used to read the column layout of another
+    const indexes = await this.dbManager.listIndexes(tableName);
+    if (!indexes.some(i => i.name.toLowerCase() === indexName.toLowerCase())) {
+      return this.jsonResponse({ success: false, error: `Index '${indexName}' not found on table '${tableName}'` }, 404);
+    }
     const columns = await this.dbManager.getIndexColumns(indexName);
     return this.jsonResponse({ success: true, data: columns });
   }
@@ -435,22 +411,15 @@ export class Router {
     return this.jsonResponse({ success: true, data: result });
   }
 
-  private jsonResponse<T>(data: ApiResponse<T>, status: number = 200, options?: { cacheable?: boolean }): Response {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-
-    // Add cache headers for cacheable responses (e.g., table schema, list tables)
-    if (options?.cacheable) {
-      headers['Cache-Control'] = 'public, max-age=300'; // 5 minutes
-      headers['Vary'] = 'Accept-Encoding';
-    } else {
-      headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
-    }
-
-    return new Response(safeJsonStringify(data), {  // Removed indentation for smaller payload
+  private jsonResponse<T>(data: ApiResponse<T>, status: number = 200): Response {
+    return new Response(safeJsonStringify(data), {
       status,
-      headers,
+      headers: {
+        'Content-Type': 'application/json',
+        // Every API response depends on the caller's API key and on live data:
+        // never let browsers or shared caches store it
+        'Cache-Control': 'no-store',
+      },
     });
   }
 }

@@ -8,7 +8,10 @@ import {
   ColumnInfo,
   IndexInfo,
   IndexColumn,
-  IndexWithColumns
+  IndexWithColumns,
+  ApiKeyInfo,
+  ApiKeyRole,
+  KeyPermissions
 } from '../types';
 
 // Re-export types for convenience
@@ -188,18 +191,29 @@ export class ApiClient {
     });
   }
 
-  async listApiKeys(): Promise<ApiResponse> {
-    return this.request('/keys');
+  async listApiKeys(): Promise<ApiResponse<ApiKeyInfo[]>> {
+    return this.request<ApiKeyInfo[]>('/keys');
   }
 
-  async createApiKey(name: string, description?: string): Promise<ApiResponse> {
+  /** Name and permissions of the key this client uses */
+  async getCurrentKey(): Promise<ApiResponse<KeyPermissions>> {
+    return this.request<KeyPermissions>('/keys/me');
+  }
+
+  /** @param tables - null for all tables (ignored for admin keys) */
+  async createApiKey(
+    name: string,
+    description?: string,
+    role: ApiKeyRole = 'admin',
+    tables: string[] | null = null,
+  ): Promise<ApiResponse<ApiKeyInfo & { key: string }>> {
     return this.request('/keys', {
       method: 'POST',
-      body: JSON.stringify({ name, description }),
+      body: JSON.stringify({ name, description, role, tables }),
     });
   }
 
-  async deleteApiKey(id: string): Promise<ApiResponse> {
-    return this.request(`/keys/${id}`, { method: 'DELETE' });
+  async deleteApiKey(name: string): Promise<ApiResponse> {
+    return this.request(`/keys/${encodeURIComponent(name)}`, { method: 'DELETE' });
   }
 }

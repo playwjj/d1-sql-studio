@@ -30,7 +30,7 @@
               Export
             </NButton>
           </NDropdown>
-          <NButton type="primary" size="small" @click="showAddModal = true">
+          <NButton v-if="authStore.canWrite" type="primary" size="small" @click="showAddModal = true">
             <template #icon><Plus :size="13" /></template>
             Add Row
           </NButton>
@@ -208,6 +208,8 @@ const tableColumns = computed<DataTableColumns<RowData>>(() => {
       });
     },
   }));
+  // Row edit / delete need a readwrite or admin key
+  if (!authStore.canWrite) return cols;
   cols.push({
     title: '',
     key: '__actions',

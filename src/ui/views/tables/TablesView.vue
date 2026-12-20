@@ -8,7 +8,7 @@
           {{ tablesStore.tableList.length }} tables
         </NText>
       </div>
-      <NSpace>
+      <NSpace v-if="authStore.isAdmin">
         <NButton secondary @click="showVisualBuilder = true">
           <template #icon><Wand2 :size="14" /></template>
           Visual Builder
@@ -112,7 +112,8 @@ const columns: DataTableColumns<TableInfo> = [
           }, { icon: () => h(Search, { size: 13 }), default: () => 'Browse' }),
           default: () => 'Open in Data Browser',
         }),
-        h(NTooltip, { trigger: 'hover' }, {
+        // Structure changes need an admin key
+        authStore.isAdmin && h(NTooltip, { trigger: 'hover' }, {
           trigger: () => h(NButton, {
             size: 'small',
             secondary: true,
@@ -120,7 +121,7 @@ const columns: DataTableColumns<TableInfo> = [
           }, { icon: () => h(Pencil, { size: 13 }) }),
           default: () => 'Edit structure',
         }),
-        h(NTooltip, { trigger: 'hover' }, {
+        authStore.isAdmin && h(NTooltip, { trigger: 'hover' }, {
           trigger: () => h(NButton, {
             size: 'small',
             type: 'error',

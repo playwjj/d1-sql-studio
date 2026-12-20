@@ -1,6 +1,6 @@
 export interface Env {
   DB: D1Database;
-  API_KEY?: string; // Optional: defaults to 'dev-api-key-change-in-production' if not set
+  API_KEY?: string; // Optional: single key used only when the API_KEYS KV namespace is not bound
   API_KEYS?: KVNamespace; // For storing multiple API keys
   ASSETS: Fetcher; // For Workers Assets
 }
@@ -13,6 +13,8 @@ export interface ApiResponse<T = any> {
     page?: number;
     limit?: number;
     total?: number;
+    changes?: number;
+    last_row_id?: number;
   };
 }
 
@@ -35,11 +37,24 @@ export interface QueryRequest {
   params?: any[];
 }
 
+export type ApiKeyRole = 'admin' | 'readwrite' | 'readonly';
+
 export interface ApiKeyData {
   key: string;
   name: string;
   description?: string;
   createdAt: string;
+  /** Absent on keys created before roles existed: treated as admin */
+  role?: ApiKeyRole;
+  /** Tables the key may use; null or absent means all tables */
+  tables?: string[] | null;
+}
+
+/** Who is calling: the authenticated key's name and permissions */
+export interface AuthContext {
+  name: string;
+  role: ApiKeyRole;
+  tables: string[] | null;
 }
 
 export interface JoinConfig {

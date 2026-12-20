@@ -14,8 +14,8 @@ const router = createRouter({
         { path: '', redirect: '/tables' },
         { path: 'tables', name: 'tables', component: () => import('@/views/tables/TablesView.vue') },
         { path: 'data',   name: 'data',   component: () => import('@/views/data/DataBrowserView.vue') },
-        { path: 'query',  name: 'query',  component: () => import('@/views/query/QueryEditorView.vue') },
-        { path: 'keys',   name: 'keys',   component: () => import('@/views/keys/ApiKeysView.vue') },
+        { path: 'query',  name: 'query',  component: () => import('@/views/query/QueryEditorView.vue'), meta: { needsQuery: true } },
+        { path: 'keys',   name: 'keys',   component: () => import('@/views/keys/ApiKeysView.vue'), meta: { adminOnly: true } },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/tables' },
@@ -39,6 +39,14 @@ router.beforeEach(async (to) => {
 
   if (auth.isAuthenticated && (to.name === 'login' || to.name === 'setup')) {
     return { name: 'tables' };
+  }
+
+  // Pages the signed-in key cannot use (the server refuses them anyway)
+  if (auth.isAuthenticated && (to.meta.adminOnly || to.meta.needsQuery)) {
+    await auth.ensurePermissions();
+    if ((to.meta.adminOnly && !auth.isAdmin) || (to.meta.needsQuery && !auth.canQuery)) {
+      return { name: 'tables' };
+    }
   }
 });
 

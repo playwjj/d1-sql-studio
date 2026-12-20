@@ -1,95 +1,30 @@
 import { Env, TableInfo, ColumnInfo, JoinQueryRequest, JoinConfig, IndexInfo, IndexColumn, CreateIndexRequest } from './types';
-import { validateIdentifier, validateIdentifiers, quoteIdentifier, validateRowData, validatePagination } from './security';
+import { validateIdentifier, validateIdentifiers, quoteIdentifier, validateRowData, validatePagination, validateColumnType, validateColumnConstraints, ValidationError } from './security';
 
-interface SchemaCache {
-  data: ColumnInfo[];
-  timestamp: number;
-}
-
-// Module-level cache - shared across all D1Manager instances within the same Worker isolate
-// This ensures cache persists across requests in Cloudflare Workers
-const globalSchemaCache = new Map<string, SchemaCache>();
-let globalTablesCache: { data: TableInfo[], timestamp: number } | null = null;
-
-const SCHEMA_TTL = 5 * 60 * 1000; // 5 minutes
-const TABLES_TTL = 5 * 60 * 1000; // 5 minutes
+// No in-process schema cache: each Worker isolate would hold its own copy, so a
+// schema change made through one isolate would stay invisible to the others.
+// sqlite_master / PRAGMA table_info lookups are cheap in D1.
 
 export class D1Manager {
   constructor(private db: D1Database) {}
 
-  async listTables(skipCache = false): Promise<TableInfo[]> {
-    const now = Date.now();
-
-    // Return cached data if valid and not forcing refresh
-    if (!skipCache && globalTablesCache && (now - globalTablesCache.timestamp) < TABLES_TTL) {
-      return globalTablesCache.data;
-    }
-
+  async listTables(): Promise<TableInfo[]> {
     const result = await this.db
       .prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name")
       .all<TableInfo>();
 
-    const tables = result.results || [];
-
-    // Update global cache
-    globalTablesCache = {
-      data: tables,
-      timestamp: now
-    };
-
-    return tables;
+    return result.results || [];
   }
 
-  async getTableSchema(tableName: string, skipCache = false): Promise<ColumnInfo[]> {
+  async getTableSchema(tableName: string): Promise<ColumnInfo[]> {
     // Validate table name to prevent SQL injection
     validateIdentifier(tableName, 'table name');
-
-    const cacheKey = tableName;
-    const now = Date.now();
-    const cached = globalSchemaCache.get(cacheKey);
-
-    // Return cached data if valid and not forcing refresh
-    if (!skipCache && cached && (now - cached.timestamp) < SCHEMA_TTL) {
-      return cached.data;
-    }
 
     const result = await this.db
       .prepare(`PRAGMA table_info(${quoteIdentifier(tableName)})`)
       .all<ColumnInfo>();
 
-    const schema = result.results || [];
-
-    // Update global cache
-    globalSchemaCache.set(cacheKey, {
-      data: schema,
-      timestamp: now
-    });
-
-    return schema;
-  }
-
-  /**
-   * Invalidate schema cache for a specific table
-   * Call this after schema-modifying operations
-   */
-  invalidateSchemaCache(tableName: string) {
-    globalSchemaCache.delete(tableName);
-  }
-
-  /**
-   * Invalidate tables list cache
-   * Call this after creating or dropping tables
-   */
-  invalidateTablesCache() {
-    globalTablesCache = null;
-  }
-
-  /**
-   * Clear all caches
-   */
-  clearAllCaches() {
-    globalSchemaCache.clear();
-    globalTablesCache = null;
+    return result.results || [];
   }
 
   async executeQuery(sql: string, params: any[] = []) {
@@ -159,7 +94,7 @@ export class D1Manager {
       for (const sortField of sortFields) {
         const parts = sortField.split(':');
         if (parts.length !== 2) {
-          throw new Error(`Invalid sort format: ${sortField}. Expected format: field:order`);
+          throw new ValidationError(`Invalid sort format: ${sortField}. Expected format: field:order`);
         }
 
         const [field, order] = parts;
@@ -171,7 +106,7 @@ export class D1Manager {
 
         // Validate sort order
         if (trimmedOrder !== 'asc' && trimmedOrder !== 'desc') {
-          throw new Error(`Invalid sort order: ${order}. Must be 'asc' or 'desc'`);
+          throw new ValidationError(`Invalid sort order: ${order}. Must be 'asc' or 'desc'`);
         }
 
         const quotedField = quoteIdentifier(trimmedField);
@@ -221,7 +156,7 @@ export class D1Manager {
     const pkColumn = schema.find(col => col.pk === 1);
 
     if (!pkColumn) {
-      throw new Error('No primary key found for table');
+      throw new ValidationError('No primary key found for table');
     }
 
     // Validate primary key column name
@@ -246,7 +181,7 @@ export class D1Manager {
     const field = schema.find(col => col.name === fieldName);
 
     if (!field) {
-      throw new Error(`Field '${fieldName}' does not exist in table '${tableName}'`);
+      throw new ValidationError(`Field '${fieldName}' does not exist in table '${tableName}'`);
     }
 
     const quotedTable = quoteIdentifier(tableName);
@@ -292,7 +227,7 @@ export class D1Manager {
     const pkColumn = schema.find(col => col.pk === 1);
 
     if (!pkColumn) {
-      throw new Error('No primary key found for table');
+      throw new ValidationError('No primary key found for table');
     }
 
     // Validate primary key column name
@@ -322,7 +257,7 @@ export class D1Manager {
     const pkColumn = schema.find(col => col.pk === 1);
 
     if (!pkColumn) {
-      throw new Error('No primary key found for table');
+      throw new ValidationError('No primary key found for table');
     }
 
     // Validate primary key column name
@@ -360,17 +295,14 @@ export class D1Manager {
     const quotedTable = quoteIdentifier(tableName);
     const quotedColumn = quoteIdentifier(columnName);
 
-    // Validate column type (must be a valid SQLite type)
-    const validTypes = ['INTEGER', 'TEXT', 'REAL', 'BLOB', 'NUMERIC'];
-    const upperType = columnType.toUpperCase();
-    if (!validTypes.some(type => upperType.startsWith(type))) {
-      throw new Error(`Invalid column type: ${columnType}. Must be one of: ${validTypes.join(', ')}`);
-    }
+    // Type and constraints are checked against a strict grammar: they are
+    // interpolated into the statement and must not be able to carry other SQL
+    const type = validateColumnType(columnType);
+    const checkedConstraints = validateColumnConstraints(constraints);
 
-    // Build the column definition
-    let columnDef = `${quotedColumn} ${columnType}`;
-    if (constraints) {
-      columnDef += ` ${constraints}`;
+    let columnDef = `${quotedColumn} ${type}`;
+    if (checkedConstraints) {
+      columnDef += ` ${checkedConstraints}`;
     }
 
     const sql = `ALTER TABLE ${quotedTable} ADD COLUMN ${columnDef}`;
@@ -455,11 +387,11 @@ export class D1Manager {
     validateIdentifier(request.indexName, 'index name');
 
     if (!request.columns || request.columns.length === 0) {
-      throw new Error('At least one column must be specified for the index');
+      throw new ValidationError('At least one column must be specified for the index');
     }
 
     if (request.columns.length > 10) {
-      throw new Error('Too many columns in index (maximum 10)');
+      throw new ValidationError('Too many columns in index (maximum 10)');
     }
 
     // Validate all column names
@@ -495,24 +427,27 @@ export class D1Manager {
    * @param request - Join query configuration
    * @returns Query results
    */
-  async executeJoinQuery(request: JoinQueryRequest) {
+  /**
+   * @param checkSql - called with the assembled SQL before it runs; throws to refuse it
+   */
+  async executeJoinQuery(request: JoinQueryRequest, checkSql?: (sql: string) => void) {
     // Validate base table
     validateIdentifier(request.baseTable, 'base table');
 
     // Validate joins
     if (!request.joins || !Array.isArray(request.joins) || request.joins.length === 0) {
-      throw new Error('At least one join must be specified');
+      throw new ValidationError('At least one join must be specified');
     }
 
     if (request.joins.length > 10) {
-      throw new Error('Too many joins (maximum 10)');
+      throw new ValidationError('Too many joins (maximum 10)');
     }
 
     // Build SELECT clause
     let selectClause = '*';
     if (request.select && request.select.length > 0) {
       if (request.select.length > 50) {
-        throw new Error('Too many columns selected (maximum 50)');
+        throw new ValidationError('Too many columns selected (maximum 50)');
       }
 
       // Validate and quote each column/expression
@@ -565,7 +500,7 @@ export class D1Manager {
 
       const validJoinTypes = ['INNER', 'LEFT', 'RIGHT', 'CROSS'];
       if (!validJoinTypes.includes(join.type)) {
-        throw new Error(`Invalid join type: ${join.type}. Must be one of: ${validJoinTypes.join(', ')}`);
+        throw new ValidationError(`Invalid join type: ${join.type}. Must be one of: ${validJoinTypes.join(', ')}`);
       }
 
       const quotedJoinTable = quoteIdentifier(join.table);
@@ -574,13 +509,13 @@ export class D1Manager {
         fromClause += ` CROSS JOIN ${quotedJoinTable}`;
       } else {
         if (!join.on) {
-          throw new Error(`JOIN condition (on) is required for ${join.type} JOIN`);
+          throw new ValidationError(`JOIN condition (on) is required for ${join.type} JOIN`);
         }
 
         // Validate ON clause contains valid identifiers
         // Simple validation: check that it doesn't contain dangerous patterns
         if (/;|--|\/\*|\*\//.test(join.on)) {
-          throw new Error('Invalid characters in JOIN condition');
+          throw new ValidationError('Invalid characters in JOIN condition');
         }
 
         fromClause += ` ${join.type} JOIN ${quotedJoinTable} ON ${join.on}`;
@@ -592,7 +527,7 @@ export class D1Manager {
     if (request.where && request.where.trim()) {
       // Simple validation for WHERE clause
       if (/;|--|\/\*|\*\//.test(request.where)) {
-        throw new Error('Invalid characters in WHERE clause');
+        throw new ValidationError('Invalid characters in WHERE clause');
       }
       whereClause = ` WHERE ${request.where}`;
     }
@@ -601,7 +536,7 @@ export class D1Manager {
     let groupByClause = '';
     if (request.groupBy && request.groupBy.length > 0) {
       if (request.groupBy.length > 20) {
-        throw new Error('Too many GROUP BY columns (maximum 20)');
+        throw new ValidationError('Too many GROUP BY columns (maximum 20)');
       }
 
       const validatedGroupBy = request.groupBy.map(col => {
@@ -624,7 +559,7 @@ export class D1Manager {
     let havingClause = '';
     if (request.having && request.having.trim()) {
       if (/;|--|\/\*|\*\//.test(request.having)) {
-        throw new Error('Invalid characters in HAVING clause');
+        throw new ValidationError('Invalid characters in HAVING clause');
       }
       havingClause = ` HAVING ${request.having}`;
     }
@@ -633,7 +568,7 @@ export class D1Manager {
     let orderByClause = '';
     if (request.orderBy && request.orderBy.trim()) {
       if (/;|--|\/\*|\*\//.test(request.orderBy)) {
-        throw new Error('Invalid characters in ORDER BY clause');
+        throw new ValidationError('Invalid characters in ORDER BY clause');
       }
       orderByClause = ` ORDER BY ${request.orderBy}`;
     }
@@ -652,6 +587,8 @@ export class D1Manager {
 
     // Construct final SQL
     const sql = `SELECT ${selectClause} FROM ${fromClause}${whereClause}${groupByClause}${havingClause}${orderByClause}${limitClause}`;
+
+    checkSql?.(sql);
 
     // Execute query with parameters
     const params = request.params || [];
