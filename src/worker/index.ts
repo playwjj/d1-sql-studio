@@ -1,4 +1,4 @@
-import { Env } from './types';
+import { Env, AuthContext } from './types';
 import { authenticate, corsHeaders } from './auth';
 import { Router } from './router';
 import { hasAnyApiKeys } from './apikeys';
@@ -21,8 +21,11 @@ export default {
       // mere presence of an Authorization header is not enough.
       const isFirstTimeSetup = isKeyCreation && !(await hasAnyApiKeys(env));
 
+      // null only for the two routes that need no key; the router enforces the rest
+      let auth: AuthContext | null = null;
       if (!isKeysStatusCheck && !isFirstTimeSetup) {
-        if (!(await authenticate(request, env))) {
+        auth = await authenticate(request, env);
+        if (!auth) {
           return new Response(
             safeJsonStringify({ success: false, error: 'Unauthorized' }),
             {
@@ -34,7 +37,7 @@ export default {
       }
 
       try {
-        const router = new Router(env);
+        const router = new Router(env, auth);
         const response = await router.route(request);
         const newHeaders = new Headers(response.headers);
         Object.entries(corsHeaders(request)).forEach(([key, value]) => newHeaders.set(key, value));

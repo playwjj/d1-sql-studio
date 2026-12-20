@@ -427,7 +427,10 @@ export class D1Manager {
    * @param request - Join query configuration
    * @returns Query results
    */
-  async executeJoinQuery(request: JoinQueryRequest) {
+  /**
+   * @param checkSql - called with the assembled SQL before it runs; throws to refuse it
+   */
+  async executeJoinQuery(request: JoinQueryRequest, checkSql?: (sql: string) => void) {
     // Validate base table
     validateIdentifier(request.baseTable, 'base table');
 
@@ -584,6 +587,8 @@ export class D1Manager {
 
     // Construct final SQL
     const sql = `SELECT ${selectClause} FROM ${fromClause}${whereClause}${groupByClause}${havingClause}${orderByClause}${limitClause}`;
+
+    checkSql?.(sql);
 
     // Execute query with parameters
     const params = request.params || [];

@@ -27,6 +27,35 @@
               :autosize="{ minRows: 2, maxRows: 4 }"
             />
           </NFormItem>
+          <NFormItem label="Permissions">
+            <NRadioGroup v-model:value="createForm.role" :disabled="creating">
+              <NSpace vertical :size="6">
+                <NRadio v-for="opt in roleOptions" :key="opt.value" :value="opt.value">
+                  <span class="role-label">{{ opt.label }}</span>
+                  <NText depth="3" style="font-size: 12px; margin-left: 6px">{{ opt.hint }}</NText>
+                </NRadio>
+              </NSpace>
+            </NRadioGroup>
+          </NFormItem>
+          <NFormItem v-if="createForm.role !== 'admin'" path="tables" label="Tables">
+            <NSpace vertical style="width: 100%">
+              <NCheckbox v-model:checked="createForm.allTables" :disabled="creating">
+                All tables, including tables created later
+              </NCheckbox>
+              <NSelect
+                v-if="!createForm.allTables"
+                v-model:value="createForm.tables"
+                :options="tableOptions"
+                multiple
+                filterable
+                placeholder="Choose the tables this key can use"
+                :disabled="creating"
+              />
+              <NText v-if="!createForm.allTables" depth="3" style="font-size: 12px">
+                Keys limited to specific tables cannot run raw SQL; they use the table and join endpoints.
+              </NText>
+            </NSpace>
+          </NFormItem>
           <NSpace>
             <NButton type="primary" :loading="creating" @click="handleCreate">Generate Key</NButton>
             <NButton @click="showCreateForm = false">Cancel</NButton>
@@ -64,19 +93,21 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, h } from 'vue';
+import { ref, computed, onMounted, h } from 'vue';
 import {
   NDataTable, NButton, NCard, NForm, NFormItem, NInput, NInputGroup,
-  NSpace, NSpin, NAlert, NEmpty, NTooltip, NText,
-  type DataTableColumns, type FormRules, type FormInst,
+  NSpace, NSpin, NAlert, NEmpty, NTooltip, NText, NTag, NRadioGroup, NRadio, NCheckbox, NSelect,
+  type DataTableColumns, type FormRules, type FormInst, type SelectOption,
 } from 'naive-ui';
 import { Key, Plus, Trash2 } from '@lucide/vue';
 import { useAuthStore } from '@/stores/auth';
 import { useNotificationStore } from '@/stores/notification';
-import type { ApiKeyInfo } from '@/types';
+import { useTablesStore } from '@/stores/tables';
+import type { ApiKeyInfo, ApiKeyRole } from '@/types';
 
 const authStore = useAuthStore();
 const notif = useNotificationStore();
+const tablesStore = useTablesStore();
 
 const keys = ref<ApiKeyInfo[]>([]);
 const loading = ref(false);
@@ -86,9 +117,26 @@ const creating = ref(false);
 const newGeneratedKey = ref('');
 const copied = ref(false);
 const createFormRef = ref<FormInst | null>(null);
-const createForm = ref({ name: '', description: '' });
+const emptyForm = () => ({ name: '', description: '', role: 'readonly' as ApiKeyRole, allTables: true, tables: [] as string[] });
+const createForm = ref(emptyForm());
+
+const roleOptions: Array<{ value: ApiKeyRole; label: string; hint: string }> = [
+  { value: 'readonly',  label: 'Read only',    hint: 'Read rows' },
+  { value: 'readwrite', label: 'Read & write', hint: 'Read, add, edit and delete rows' },
+  { value: 'admin',     label: 'Admin',        hint: 'Everything, including schema changes and API keys' },
+];
+
+const roleTagType: Record<ApiKeyRole, 'success' | 'info' | 'default'> = { admin: 'success', readwrite: 'info', readonly: 'default' };
+const roleLabel = (role: ApiKeyRole) => roleOptions.find(o => o.value === role)?.label ?? role;
+
+const tableOptions = computed<SelectOption[]>(() => tablesStore.tableList.map(t => ({ label: t.name, value: t.name })));
 
 const createRules: FormRules = {
+  tables: [{
+    trigger: 'change',
+    validator: () => createForm.value.role === 'admin' || createForm.value.allTables || createForm.value.tables.length > 0,
+    message: 'Choose at least one table, or allow all tables',
+  }],
   name: [
     { required: true, message: 'Key name is required', trigger: 'blur' },
     { min: 3, max: 50, message: 'Name must be 3–50 characters', trigger: 'blur' },
@@ -110,6 +158,19 @@ const columns: DataTableColumns<ApiKeyInfo> = [
       : h(NText, { depth: 3, style: 'font-style: italic; font-size: 13px' }, { default: () => 'No description' }),
   },
   {
+    title: 'Role',
+    key: 'role',
+    width: 120,
+    render: row => h(NTag, { size: 'small', bordered: false, type: roleTagType[row.role] }, { default: () => roleLabel(row.role) }),
+  },
+  {
+    title: 'Tables',
+    key: 'tables',
+    render: row => row.role === 'admin' || row.tables === null
+      ? h(NText, { depth: 3, style: 'font-size: 13px' }, { default: () => 'All tables' })
+      : h('div', { class: 'table-tags' }, row.tables.map(t => h(NTag, { size: 'small', bordered: false }, { default: () => t }))),
+  },
+  {
     title: 'Created',
     key: 'createdAt',
     width: 130,
@@ -127,7 +188,7 @@ const columns: DataTableColumns<ApiKeyInfo> = [
         h(NTooltip, { trigger: 'hover' }, {
           trigger: () => h(NButton, {
             size: 'small', type: 'error', ghost: true,
-            onClick: () => handleDelete(row.id, row.name),
+            onClick: () => handleDelete(row.name),
           }, { icon: () => h(Trash2, { size: 13 }) }),
           default: () => 'Delete key',
         }),
@@ -141,7 +202,7 @@ async function loadKeys() {
   try {
     const res = await authStore.apiClient.listApiKeys();
     if (res.success && res.data) {
-      keys.value = res.data as ApiKeyInfo[];
+      keys.value = res.data;
     } else {
       error.value = res.error ?? 'Failed to load keys';
     }
@@ -156,10 +217,13 @@ async function handleCreate() {
   try { await createFormRef.value?.validate(); } catch { return; }
   creating.value = true;
   try {
-    const res = await authStore.apiClient.createApiKey(createForm.value.name, createForm.value.description);
+    const { name, description, role, allTables, tables } = createForm.value;
+    const res = await authStore.apiClient.createApiKey(
+      name, description, role, role === 'admin' || allTables ? null : tables,
+    );
     if (res.success && res.data) {
-      newGeneratedKey.value = (res.data as { key: string }).key;
-      createForm.value = { name: '', description: '' };
+      newGeneratedKey.value = res.data.key;
+      createForm.value = emptyForm();
       await loadKeys();
     } else {
       notif.showToast({ message: res.error ?? 'Failed to create key', type: 'error' });
@@ -182,7 +246,7 @@ function dismissNewKey() {
   showCreateForm.value = false;
 }
 
-async function handleDelete(id: string, name: string) {
+async function handleDelete(name: string) {
   const ok = await notif.showConfirm({
     title: `Delete "${name}"?`,
     content: 'This key will stop working immediately.',
@@ -191,7 +255,7 @@ async function handleDelete(id: string, name: string) {
   });
   if (!ok) return;
   try {
-    const res = await authStore.apiClient.deleteApiKey(id);
+    const res = await authStore.apiClient.deleteApiKey(name);
     if (res.success !== false) {
       notif.showToast({ message: `Key "${name}" deleted`, type: 'success' });
       await loadKeys();
@@ -230,6 +294,16 @@ onMounted(loadKeys);
   margin: 0;
   font-size: 18px;
   font-weight: 600;
+}
+
+.role-label {
+  font-weight: 500;
+}
+
+:deep(.table-tags) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 :deep(.key-name) {

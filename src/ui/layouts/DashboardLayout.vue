@@ -55,6 +55,12 @@
 
       <!-- Footer -->
       <div v-show="!siderCollapsed" class="sidebar-footer">
+        <div v-if="authStore.permissions" class="sidebar-key">
+          <span class="sidebar-key-name">{{ authStore.permissions.name }}</span>
+          <NTag size="tiny" :bordered="false" :type="authStore.isAdmin ? 'success' : authStore.canWrite ? 'info' : 'default'">
+            {{ authStore.permissions.role }}
+          </NTag>
+        </div>
         <NButton text size="small" @click="authStore.logout()">
           <template #icon><LogOut :size="14" /></template>
           Sign Out
@@ -72,7 +78,7 @@
 import { computed, ref, onMounted, h } from 'vue';
 import { useRoute, useRouter, RouterView } from 'vue-router';
 import {
-  NLayout, NLayoutSider, NLayoutContent, NMenu, NDivider, NSpin, NButton, NInput,
+  NLayout, NLayoutSider, NLayoutContent, NMenu, NDivider, NSpin, NButton, NInput, NTag,
   type MenuOption,
 } from 'naive-ui';
 import { Database, Table2, Search, Code2, Key, LogOut } from '@lucide/vue';
@@ -86,11 +92,12 @@ const tablesStore = useTablesStore();
 
 const currentRoute = computed(() => route.name as string);
 
-const menuOptions: MenuOption[] = [
+// Only offer pages the signed-in key can use
+const menuOptions = computed<MenuOption[]>(() => [
   { label: 'Tables',    key: 'tables', icon: () => h(Table2, { size: 15 }) },
-  { label: 'SQL Query', key: 'query',  icon: () => h(Code2,  { size: 15 }) },
-  { label: 'API Keys',  key: 'keys',   icon: () => h(Key,    { size: 15 }) },
-];
+  ...(authStore.canQuery ? [{ label: 'SQL Query', key: 'query', icon: () => h(Code2, { size: 15 }) }] : []),
+  ...(authStore.isAdmin ? [{ label: 'API Keys', key: 'keys', icon: () => h(Key, { size: 15 }) }] : []),
+]);
 
 const siderCollapsed = ref(false);
 const tableFilter = ref('');
@@ -116,6 +123,7 @@ function handleTableSelect(tableName: string) {
 }
 
 onMounted(() => {
+  authStore.ensurePermissions();
   tablesStore.loadTables(authStore.apiClient);
 });
 </script>
@@ -163,5 +171,21 @@ onMounted(() => {
 .sidebar-footer {
   padding: 12px 18px;
   border-top: 1px solid #dde1eb;
+}
+
+.sidebar-key {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+
+.sidebar-key-name {
+  font-size: 12px;
+  color: #4a5068;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

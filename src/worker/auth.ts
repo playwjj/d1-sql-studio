@@ -1,4 +1,4 @@
-import { Env } from './types';
+import { Env, AuthContext } from './types';
 import { validateApiKey } from './apikeys';
 
 /**
@@ -16,10 +16,11 @@ export function getBearerToken(request: Request): string | null {
  * Checks the request's API key: against KV when API_KEYS is bound, otherwise
  * against the API_KEY secret. With neither configured every request is refused;
  * there is no built-in default key.
+ * @returns the caller's identity and permissions, or null when unauthenticated
  */
-export async function authenticate(request: Request, env: Env): Promise<boolean> {
+export async function authenticate(request: Request, env: Env): Promise<AuthContext | null> {
   const token = getBearerToken(request);
-  if (!token) return false;
+  if (!token) return null;
   return validateApiKey(env, token);
 }
 

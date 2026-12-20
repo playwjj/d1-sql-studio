@@ -1,8 +1,9 @@
-import { Env, ApiKeyData } from './types';
+import { Env, ApiKeyData, ApiKeyRole, AuthContext } from './types';
+import { normalizePermissions, ForbiddenError } from './permissions';
+import { ValidationError } from './security';
 
-// API Key cache configuration
 interface CachedApiKey {
-  valid: boolean;
+  ctx: AuthContext | null;
   timestamp: number;
 }
 
@@ -11,8 +12,11 @@ const apiKeyCache = new Map<string, CachedApiKey>();
 // stays usable on others until their entry expires
 const CACHE_TTL = 60 * 1000; // 1 minute
 
-// Note: Cache cleanup is not needed in Workers - instances restart periodically
-// and stale entries are ignored during TTL check
+/** Name reported for the single API_KEY secret used when KV is not bound */
+export const ENV_KEY_NAME = 'API_KEY (environment)';
+
+/** Public view of a key: everything except the secret */
+export type ApiKeyInfo = Omit<ApiKeyData, 'key'> & { role: ApiKeyRole; tables: string[] | null };
 
 // Constant-time string comparison, so response timing does not leak the key
 function timingSafeEqual(a: string, b: string): boolean {
@@ -26,6 +30,20 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+function toAuthContext(data: ApiKeyData): AuthContext {
+  return { name: data.name, role: data.role ?? 'admin', tables: data.tables ?? null };
+}
+
+function toInfo(data: ApiKeyData): ApiKeyInfo {
+  return {
+    name: data.name,
+    description: data.description,
+    createdAt: data.createdAt,
+    role: data.role ?? 'admin',
+    tables: data.tables ?? null,
+  };
+}
+
 // Generate a random API key
 export function generateApiKey(): string {
   const array = new Uint8Array(32);
@@ -33,16 +51,27 @@ export function generateApiKey(): string {
   return Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-// Store an API key in KV
-export async function createApiKey(env: Env, name: string, description?: string): Promise<ApiKeyData> {
+/**
+ * Store a new API key in KV.
+ * @param role, tables - permissions; see permissions.ts. Role defaults to admin.
+ */
+export async function createApiKey(
+  env: Env,
+  name: string,
+  description?: string,
+  role?: unknown,
+  tables?: unknown,
+): Promise<ApiKeyData> {
   if (!env.API_KEYS) {
     throw new Error('API_KEYS KV namespace not bound');
   }
 
+  const permissions = normalizePermissions(role, tables);
+
   // Check if name already exists
   const existingKey = await env.API_KEYS.get(`name:${name}`);
   if (existingKey) {
-    throw new Error('An API key with this name already exists');
+    throw new ValidationError('An API key with this name already exists');
   }
 
   const key = generateApiKey();
@@ -51,6 +80,8 @@ export async function createApiKey(env: Env, name: string, description?: string)
     name,
     description,
     createdAt: new Date().toISOString(),
+    role: permissions.role,
+    tables: permissions.tables,
   };
 
   // Store the key data with the key as the KV key
@@ -70,11 +101,16 @@ export async function createApiKey(env: Env, name: string, description?: string)
   return keyData;
 }
 
-// Validate an API key with caching (read-only, no KV writes)
-export async function validateApiKey(env: Env, key: string): Promise<boolean> {
+/**
+ * Looks up an API key (cached, read-only: no KV writes).
+ * @returns the caller's identity and permissions, or null when the key is invalid
+ */
+export async function validateApiKey(env: Env, key: string): Promise<AuthContext | null> {
   if (!env.API_KEYS) {
     // Fallback to the API_KEY secret when KV is not bound. No secret, no access.
-    return !!env.API_KEY && timingSafeEqual(key, env.API_KEY);
+    return env.API_KEY && timingSafeEqual(key, env.API_KEY)
+      ? { name: ENV_KEY_NAME, role: 'admin', tables: null }
+      : null;
   }
 
   const now = Date.now();
@@ -82,64 +118,60 @@ export async function validateApiKey(env: Env, key: string): Promise<boolean> {
   // Check cache first
   const cached = apiKeyCache.get(key);
   if (cached && (now - cached.timestamp) < CACHE_TTL) {
-    // Cache hit - return immediately
-    return cached.valid;
+    return cached.ctx;
   }
 
   // Cache miss - fetch from KV
-  const keyData = await env.API_KEYS.get(`key:${key}`);
+  const raw = await env.API_KEYS.get(`key:${key}`);
+  const ctx = raw ? toAuthContext(JSON.parse(raw) as ApiKeyData) : null;
 
   // Cache the result (both positive and negative)
-  const isValid = keyData !== null;
-  apiKeyCache.set(key, {
-    valid: isValid,
-    timestamp: now,
-  });
+  apiKeyCache.set(key, { ctx, timestamp: now });
 
-  return isValid;
+  return ctx;
+}
+
+async function getKeyDataByName(env: Env, name: string): Promise<ApiKeyData | null> {
+  const keyValue = await env.API_KEYS!.get(`name:${name}`);
+  if (!keyValue) return null;
+  const raw = await env.API_KEYS!.get(`key:${keyValue}`);
+  return raw ? (JSON.parse(raw) as ApiKeyData) : null;
 }
 
 // Get all API keys (without exposing full key values)
-export async function listApiKeys(env: Env): Promise<Omit<ApiKeyData, 'key'>[]> {
+export async function listApiKeys(env: Env): Promise<ApiKeyInfo[]> {
   if (!env.API_KEYS) {
     throw new Error('API_KEYS KV namespace not bound');
   }
 
   const namesList = await getAllKeysList(env);
-  const keys: Omit<ApiKeyData, 'key'>[] = [];
-
-  for (const name of namesList) {
-    const keyValue = await env.API_KEYS.get(`name:${name}`);
-    if (keyValue) {
-      const keyData = await env.API_KEYS.get(`key:${keyValue}`);
-      if (keyData) {
-        const data: ApiKeyData = JSON.parse(keyData);
-        keys.push({
-          name: data.name,
-          description: data.description,
-          createdAt: data.createdAt,
-        });
-      }
-    }
-  }
-
-  return keys;
+  const all = await Promise.all(namesList.map(name => getKeyDataByName(env, name)));
+  return all.filter((d): d is ApiKeyData => d !== null).map(toInfo);
 }
 
-// Delete an API key by name
+/**
+ * Delete an API key by name. The last admin key cannot be deleted: without one
+ * nobody could manage keys or change the schema any more.
+ */
 export async function deleteApiKey(env: Env, name: string): Promise<boolean> {
   if (!env.API_KEYS) {
     throw new Error('API_KEYS KV namespace not bound');
   }
 
-  // Get the key value from the name
-  const keyValue = await env.API_KEYS.get(`name:${name}`);
-  if (!keyValue) {
-    throw new Error('API key not found');
+  const target = await getKeyDataByName(env, name);
+  if (!target) {
+    throw new ValidationError('API key not found');
+  }
+
+  if ((target.role ?? 'admin') === 'admin') {
+    const others = (await listApiKeys(env)).filter(k => k.name !== name && k.role === 'admin');
+    if (others.length === 0) {
+      throw new ForbiddenError('Cannot delete the last admin API key');
+    }
   }
 
   // Remove both the key and name mappings
-  await env.API_KEYS.delete(`key:${keyValue}`);
+  await env.API_KEYS.delete(`key:${target.key}`);
   await env.API_KEYS.delete(`name:${name}`);
 
   // Update the list
@@ -148,7 +180,7 @@ export async function deleteApiKey(env: Env, name: string): Promise<boolean> {
   await env.API_KEYS.put('keys:list', JSON.stringify(updatedList));
 
   // Clear cache for deleted key
-  apiKeyCache.delete(keyValue);
+  apiKeyCache.delete(target.key);
 
   return true;
 }

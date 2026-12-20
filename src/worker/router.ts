@@ -1,4 +1,5 @@
-import { Env, ApiResponse, JoinQueryRequest, CreateIndexRequest } from './types';
+import { Env, ApiResponse, JoinQueryRequest, CreateIndexRequest, AuthContext } from './types';
+import { ForbiddenError, requireAdmin, requireTableAccess, requireQueryPermission, requireSafeJoinSql, filterTables } from './permissions';
 import { D1Manager } from './db';
 import { createApiKey, listApiKeys, deleteApiKey, hasAnyApiKeys } from './apikeys';
 import { validateSQLStatement, validateCreateTableStatement, ValidationError } from './security';
@@ -7,7 +8,11 @@ import { safeJsonStringify } from './utils';
 export class Router {
   private dbManager: D1Manager;
 
-  constructor(private env: Env) {
+  /**
+   * @param auth - the caller; null only for GET /api/keys/status and for
+   *               first-time setup (POST /api/keys while no key exists)
+   */
+  constructor(private env: Env, private auth: AuthContext | null) {
     // Check if D1 database is bound
     if (!env.DB) {
       throw new Error('DATABASE_NOT_BOUND');
@@ -15,10 +20,17 @@ export class Router {
     this.dbManager = new D1Manager(env.DB);
   }
 
+  /** The authenticated caller; index.ts guarantees one on every route but the two above */
+  private get ctx(): AuthContext {
+    if (!this.auth) throw new ForbiddenError('Authentication required');
+    return this.auth;
+  }
+
   async route(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
+    const segment = (i: number) => decodeURIComponent(path.split('/')[i]);
 
     try {
       // API Key Management Routes
@@ -26,17 +38,22 @@ export class Router {
         return await this.checkKeysStatus();
       }
 
+      if (method === 'GET' && path === '/api/keys/me') {
+        return this.jsonResponse({ success: true, data: this.ctx });
+      }
+
       if (method === 'POST' && path === '/api/keys') {
         return await this.createKey(request);
       }
 
       if (method === 'GET' && path === '/api/keys') {
+        requireAdmin(this.ctx);
         return await this.listKeys();
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/keys\/[^/]+$/)) {
-        const name = decodeURIComponent(path.split('/')[3]);
-        return await this.deleteKey(name);
+        requireAdmin(this.ctx);
+        return await this.deleteKey(segment(3));
       }
 
       // Database Routes
@@ -45,7 +62,8 @@ export class Router {
       }
 
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/schema$/)) {
-        const tableName = path.split('/')[3];
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
         return await this.getTableSchema(tableName);
       }
 
@@ -58,16 +76,18 @@ export class Router {
       }
 
       if (method === 'POST' && path === '/api/tables') {
+        requireAdmin(this.ctx);
         return await this.createTable(request);
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/tables\/[^/]+$/)) {
-        const tableName = path.split('/')[3];
-        return await this.dropTable(tableName);
+        requireAdmin(this.ctx);
+        return await this.dropTable(segment(3));
       }
 
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/rows$/)) {
-        const tableName = path.split('/')[3];
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
         const field = url.searchParams.get('field');
         const value = url.searchParams.get('value');
 
@@ -87,90 +107,87 @@ export class Router {
       }
 
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/rows\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = parts[3];
-        const id = parts[5];
-        return await this.getRow(tableName, id);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
+        return await this.getRow(tableName, segment(5));
       }
 
       if (method === 'POST' && path.match(/^\/api\/tables\/[^/]+\/rows$/)) {
-        const tableName = path.split('/')[3];
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'write');
         return await this.insertRow(request, tableName);
       }
 
       if (method === 'PUT' && path.match(/^\/api\/tables\/[^/]+\/rows\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = parts[3];
-        const id = parts[5];
-        return await this.updateRow(request, tableName, id);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'write');
+        return await this.updateRow(request, tableName, segment(5));
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/tables\/[^/]+\/rows\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = parts[3];
-        const id = parts[5];
-        return await this.deleteRow(tableName, id);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'write');
+        return await this.deleteRow(tableName, segment(5));
       }
 
-      // Table schema modification routes
+      // Table schema modification routes (admin only)
       if (method === 'POST' && path.match(/^\/api\/tables\/[^/]+\/columns$/)) {
-        const tableName = decodeURIComponent(path.split('/')[3]);
-        return await this.addColumn(request, tableName);
+        requireAdmin(this.ctx);
+        return await this.addColumn(request, segment(3));
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/tables\/[^/]+\/columns\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = decodeURIComponent(parts[3]);
-        const columnName = decodeURIComponent(parts[5]);
-        return await this.dropColumn(tableName, columnName);
+        requireAdmin(this.ctx);
+        return await this.dropColumn(segment(3), segment(5));
       }
 
       if (method === 'PUT' && path.match(/^\/api\/tables\/[^/]+\/columns\/[^/]+$/)) {
-        const parts = path.split('/');
-        const tableName = decodeURIComponent(parts[3]);
-        const oldColumnName = decodeURIComponent(parts[5]);
-        return await this.renameColumn(request, tableName, oldColumnName);
+        requireAdmin(this.ctx);
+        return await this.renameColumn(request, segment(3), segment(5));
       }
 
       if (method === 'PUT' && path.match(/^\/api\/tables\/[^/]+\/rename$/)) {
-        const tableName = decodeURIComponent(path.split('/')[3]);
-        return await this.renameTable(request, tableName);
+        requireAdmin(this.ctx);
+        return await this.renameTable(request, segment(3));
       }
 
       // Index management routes
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/indexes$/)) {
-        const tableName = decodeURIComponent(path.split('/')[3]);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
         return await this.listIndexes(tableName);
       }
 
       if (method === 'GET' && path.match(/^\/api\/tables\/[^/]+\/indexes\/[^/]+\/columns$/)) {
-        const parts = path.split('/');
-        const indexName = decodeURIComponent(parts[5]);
-        return await this.getIndexColumns(indexName);
+        const tableName = segment(3);
+        requireTableAccess(this.ctx, tableName, 'read');
+        return await this.getIndexColumns(tableName, segment(5));
       }
 
       if (method === 'POST' && path.match(/^\/api\/tables\/[^/]+\/indexes$/)) {
-        const tableName = decodeURIComponent(path.split('/')[3]);
-        return await this.createIndex(request, tableName);
+        requireAdmin(this.ctx);
+        return await this.createIndex(request, segment(3));
       }
 
       if (method === 'DELETE' && path.match(/^\/api\/tables\/[^/]+\/indexes\/[^/]+$/)) {
-        const parts = path.split('/');
-        const indexName = decodeURIComponent(parts[5]);
-        return await this.dropIndex(indexName);
+        requireAdmin(this.ctx);
+        return await this.dropIndex(segment(5));
       }
 
       return this.jsonResponse({ success: false, error: 'Not found' }, 404);
     } catch (error: any) {
-      // Bad client input (validation failures, malformed JSON bodies) is a 400
-      const status = error instanceof ValidationError || error instanceof SyntaxError ? 400 : 500;
+      // Bad client input (validation failures, malformed JSON bodies) is a 400,
+      // a valid key without the needed permission a 403
+      const status = error instanceof ForbiddenError ? 403
+        : error instanceof ValidationError || error instanceof SyntaxError ? 400
+        : 500;
       return this.jsonResponse({ success: false, error: error.message }, status);
     }
   }
 
   private async listTables(): Promise<Response> {
     const tables = await this.dbManager.listTables();
-    return this.jsonResponse({ success: true, data: tables });
+    return this.jsonResponse({ success: true, data: filterTables(this.ctx, tables) });
   }
 
   private async getTableSchema(tableName: string): Promise<Response> {
@@ -185,6 +202,7 @@ export class Router {
     // and index management (CREATE INDEX, DROP INDEX)
     // Still blocks dangerous schema changes (CREATE TABLE, DROP TABLE, ALTER, TRUNCATE)
     validateSQLStatement(body.sql);
+    requireQueryPermission(this.ctx, body.sql);
 
     const d1Result = await this.dbManager.executeQuery(body.sql, body.params);
     return this.jsonResponse({
@@ -197,8 +215,15 @@ export class Router {
   private async executeJoinQuery(request: Request): Promise<Response> {
     const body = await request.json<JoinQueryRequest>();
 
-    // Execute the structured join query
-    const result = await this.dbManager.executeJoinQuery(body);
+    // Every table named in the join must be readable by this key; the SQL the
+    // join builds is checked before it runs (see requireSafeJoinSql)
+    const ctx = this.ctx;
+    requireTableAccess(ctx, body?.baseTable ?? '', 'read');
+    for (const join of Array.isArray(body?.joins) ? body.joins : []) {
+      requireTableAccess(ctx, join?.table ?? '', 'read');
+    }
+
+    const result = await this.dbManager.executeJoinQuery(body, sql => requireSafeJoinSql(ctx, sql));
     return this.jsonResponse({ success: true, data: result });
   }
 
@@ -277,14 +302,23 @@ export class Router {
   }
 
   private async createKey(request: Request): Promise<Response> {
-    const body = await request.json<{ name: string; description?: string }>();
+    const body = await request.json<{ name: string; description?: string; role?: unknown; tables?: unknown }>();
 
-    // Authorization (a valid key, or first-time setup with no keys yet) is enforced in index.ts
+    // index.ts lets this through without a key only for first-time setup;
+    // otherwise an admin key is required
+    if (this.auth) {
+      requireAdmin(this.auth);
+    }
+
     if (!body?.name || typeof body.name !== 'string' || !body.name.trim()) {
       return this.jsonResponse({ success: false, error: 'Key name is required' }, 400);
     }
 
-    const keyData = await createApiKey(this.env, body.name, body.description);
+    // The first key is always an admin key, whatever was asked for
+    const role = this.auth ? body.role : 'admin';
+    const tables = this.auth ? body.tables : null;
+
+    const keyData = await createApiKey(this.env, body.name, body.description, role, tables);
     return this.jsonResponse({ success: true, data: keyData });
   }
 
@@ -346,7 +380,13 @@ export class Router {
     return this.jsonResponse({ success: true, data: indexes });
   }
 
-  private async getIndexColumns(indexName: string): Promise<Response> {
+  private async getIndexColumns(tableName: string, indexName: string): Promise<Response> {
+    // The index must belong to the table in the path, so access to one table
+    // cannot be used to read the column layout of another
+    const indexes = await this.dbManager.listIndexes(tableName);
+    if (!indexes.some(i => i.name.toLowerCase() === indexName.toLowerCase())) {
+      return this.jsonResponse({ success: false, error: `Index '${indexName}' not found on table '${tableName}'` }, 404);
+    }
     const columns = await this.dbManager.getIndexColumns(indexName);
     return this.jsonResponse({ success: true, data: columns });
   }

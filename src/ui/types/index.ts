@@ -241,11 +241,25 @@ export interface ExportOptions {
 /**
  * API Key info returned from the server
  */
+/**
+ * admin: everything; readwrite: read and change rows; readonly: read rows.
+ * See src/worker/permissions.ts for the full rules.
+ */
+export type ApiKeyRole = 'admin' | 'readwrite' | 'readonly';
+
+/** Permissions of an API key; tables null means all tables */
+export interface KeyPermissions {
+  name: string;
+  role: ApiKeyRole;
+  tables: string[] | null;
+}
+
 export interface ApiKeyInfo {
-  id: string;
   name: string;
   description?: string;
   createdAt?: string;
+  role: ApiKeyRole;
+  tables: string[] | null;
 }
 
 /**

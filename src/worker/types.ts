@@ -37,11 +37,24 @@ export interface QueryRequest {
   params?: any[];
 }
 
+export type ApiKeyRole = 'admin' | 'readwrite' | 'readonly';
+
 export interface ApiKeyData {
   key: string;
   name: string;
   description?: string;
   createdAt: string;
+  /** Absent on keys created before roles existed: treated as admin */
+  role?: ApiKeyRole;
+  /** Tables the key may use; null or absent means all tables */
+  tables?: string[] | null;
+}
+
+/** Who is calling: the authenticated key's name and permissions */
+export interface AuthContext {
+  name: string;
+  role: ApiKeyRole;
+  tables: string[] | null;
 }
 
 export interface JoinConfig {

@@ -126,6 +126,24 @@ API keys are managed through the UI and stored in Cloudflare KV.
 4. **Save the generated key** — it's only shown once
 5. Log in with your new key
 
+The first key is always an **admin** key. Create further keys under **API Keys** in the UI.
+
+### Key Permissions
+
+Every key has a role and, optionally, a list of tables it may use.
+
+| Role | Can do |
+|------|--------|
+| `admin` | Everything: rows, schema changes (tables, columns, indexes), raw SQL, API key management |
+| `readwrite` | Read, insert, update and delete rows; raw SQL data changes (`INSERT`/`UPDATE`/`DELETE`/`REPLACE`) |
+| `readonly` | Read rows; read-only raw SQL (`SELECT`/`WITH`/`VALUES`/`EXPLAIN`, introspection `PRAGMA`s) |
+
+- **Tables:** a non-admin key can be limited to specific tables. Other tables are hidden from `GET /api/tables` and refused with `403` everywhere else. Admin keys always cover all tables.
+- **Raw SQL with a table list:** `/api/query` cannot be reliably limited to tables, so keys limited to specific tables cannot use it. They use the table and join endpoints; joins for such keys may not contain subqueries, `UNION`, or `IN table`.
+- **Existing keys** created before roles existed are treated as `admin`.
+- The last admin key cannot be deleted.
+- A valid key without the needed permission gets `403 Forbidden`; an invalid key gets `401`.
+
 ## 🏗️ Build
 
 ```bash
@@ -137,6 +155,9 @@ npm run build:worker
 
 # Full build (frontend + type check)
 npm run build
+
+# Run the Worker unit tests (vitest)
+npm test
 ```
 
 ## 🚀 Deployment
@@ -303,9 +324,9 @@ Content-Type: application/json
 }
 ```
 
-**Allowed statements:** `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `PRAGMA`
+**Allowed statements:** `SELECT`, `WITH`, `VALUES`, `EXPLAIN`, `PRAGMA`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `CREATE [UNIQUE] INDEX`, `DROP INDEX` — further limited by the key's role (see [Key Permissions](#key-permissions)).
 
-**Security:** parameterized queries, multiple statements blocked, DDL not allowed via this endpoint.
+**Security:** parameterized queries, multiple statements blocked, table/view/trigger DDL not allowed via this endpoint.
 
 ### Multi-Table Join Query
 
@@ -371,10 +392,20 @@ DELETE /api/tables/:tableName/indexes/:indexName          # Drop index
 ### API Key Management
 
 ```bash
-GET    /api/keys          # List keys
-POST   /api/keys          # Create key (body: { name, description? })
-DELETE /api/keys/:id      # Delete key
+GET    /api/keys/me       # Name and permissions of the calling key (any key)
+GET    /api/keys          # List keys (admin)
+POST   /api/keys          # Create key (admin) — body: { name, description?, role?, tables? }
+DELETE /api/keys/:name    # Delete key (admin)
 GET    /api/keys/status   # Check if any keys exist (unauthenticated)
+```
+
+```bash
+# A read-only key limited to two tables
+POST /api/keys
+{ "name": "reporting", "role": "readonly", "tables": ["orders", "customers"] }
+
+# role: "admin" (default) | "readwrite" | "readonly"
+# tables: omit or null for all tables; ignored for admin keys
 ```
 
 ## 📝 Scripts Reference
@@ -388,6 +419,7 @@ GET    /api/keys/status   # Check if any keys exist (unauthenticated)
 | `npm run build:worker` | Type-check Worker |
 | `npm run preview` | Preview production build |
 | `npm run deploy` | Build UI + deploy to Cloudflare |
+| `npm test` | Run Worker unit tests |
 
 ## 🎯 Tech Stack
 
@@ -411,9 +443,10 @@ GET    /api/keys/status   # Check if any keys exist (unauthenticated)
 
 ## 🔒 Security Features
 
-- **API Key Management** — Multi-user support, bcrypt-hashed storage in KV
+- **API Key Management** — Multiple keys stored in KV, managed through the UI
+- **Role-Based Permissions** — admin / readwrite / readonly keys, optionally limited to specific tables
 - **SQL Injection Protection** — Identifier validation with strict regex
-- **Query Whitelisting** — Only SELECT/INSERT/UPDATE/DELETE/PRAGMA via `/api/query`
+- **Query Whitelisting** — SQL is lexed (strings, identifiers, comments) before statement-type and multi-statement checks
 - **Identifier Quoting** — All SQL identifiers automatically quoted
 - **Same-Origin CORS** — API restricted to same-origin requests by default
 - **Session Persistence** — Auto-login from localStorage, cleared on logout
