@@ -116,6 +116,67 @@ export class ValidationError extends Error {
   }
 }
 
+/** A run of SQL text: plain code, a quoted literal / identifier, or a comment. */
+interface SqlSegment {
+  kind: 'code' | 'quoted' | 'comment';
+  start: number;
+  end: number;
+}
+
+/**
+ * Splits SQL into code, quoted ('...', "...", `...`, [...]) and comment
+ * (-- ..., block) segments. Doubled-quote escapes are honoured.
+ * @throws ValidationError on an unterminated literal, identifier or block comment
+ */
+function scanSql(sql: string): SqlSegment[] {
+  const segments: SqlSegment[] = [];
+  const n = sql.length;
+  let i = 0;
+  let codeStart = 0;
+
+  const push = (kind: SqlSegment['kind'], start: number, end: number) => {
+    if (codeStart < start) segments.push({ kind: 'code', start: codeStart, end: start });
+    segments.push({ kind, start, end });
+    codeStart = end;
+  };
+
+  while (i < n) {
+    const c = sql[i];
+    if (c === "'" || c === '"' || c === '`') {
+      let j = i + 1;
+      for (;;) {
+        if (j >= n) throw new ValidationError('Invalid SQL: unterminated quoted string or identifier');
+        if (sql[j] === c) {
+          if (sql[j + 1] === c) { j += 2; continue; }
+          break;
+        }
+        j++;
+      }
+      push('quoted', i, j + 1);
+      i = j + 1;
+    } else if (c === '[') {
+      const close = sql.indexOf(']', i + 1);
+      if (close === -1) throw new ValidationError('Invalid SQL: unterminated [identifier]');
+      push('quoted', i, close + 1);
+      i = close + 1;
+    } else if (c === '-' && sql[i + 1] === '-') {
+      const newline = sql.indexOf('\n', i);
+      const end = newline === -1 ? n : newline;
+      push('comment', i, end);
+      i = end;
+    } else if (c === '/' && sql[i + 1] === '*') {
+      const close = sql.indexOf('*/', i + 2);
+      if (close === -1) throw new ValidationError('Invalid SQL: unterminated block comment');
+      push('comment', i, close + 2);
+      i = close + 2;
+    } else {
+      i++;
+    }
+  }
+  if (codeStart < n) segments.push({ kind: 'code', start: codeStart, end: n });
+  return segments;
+}
+
 /**
  * Returns a copy of `sql` in which string literals, quoted identifiers and
  * comments can no longer be mistaken for SQL keywords or separators:
@@ -127,48 +188,37 @@ export class ValidationError extends Error {
  * @throws ValidationError on an unterminated literal, identifier or block comment
  */
 export function maskSql(sql: string): string {
-  let out = '';
-  let i = 0;
-  const n = sql.length;
+  return scanSql(sql).map(seg => {
+    if (seg.kind === 'code') return sql.slice(seg.start, seg.end);
+    if (seg.kind === 'comment') return ' ';
+    const open = sql[seg.start];
+    return open === '[' ? '[]' : open + open;
+  }).join('').toUpperCase();
+}
 
-  const skipQuoted = (quote: string) => {
-    // i points at the opening quote
-    i++;
-    while (i < n) {
-      if (sql[i] === quote) {
-        if (quote !== ']' && sql[i + 1] === quote) { i += 2; continue; }
-        i++;
-        return;
-      }
-      i++;
-    }
-    throw new ValidationError('Invalid SQL: unterminated quoted string or identifier');
-  };
-
-  while (i < n) {
-    const c = sql[i];
-    if (c === "'" || c === '"' || c === '`') {
-      skipQuoted(c);
-      out += c + c;
-    } else if (c === '[') {
-      const close = sql.indexOf(']', i + 1);
-      if (close === -1) throw new ValidationError('Invalid SQL: unterminated [identifier]');
-      i = close + 1;
-      out += '[]';
-    } else if (c === '-' && sql[i + 1] === '-') {
-      while (i < n && sql[i] !== '\n') i++;
-      out += ' ';
-    } else if (c === '/' && sql[i + 1] === '*') {
-      const close = sql.indexOf('*/', i + 2);
-      if (close === -1) throw new ValidationError('Invalid SQL: unterminated block comment');
-      i = close + 2;
-      out += ' ';
-    } else {
-      out += c;
-      i++;
+/**
+ * Splits a script into statements at semicolons outside literals, quoted
+ * identifiers and comments. Statements that hold only whitespace or comments
+ * are dropped; the rest are returned trimmed, without their trailing ';'.
+ * @throws ValidationError on an unterminated literal, identifier or block comment
+ */
+export function splitSqlStatements(sql: string): string[] {
+  const cuts: number[] = [];
+  for (const seg of scanSql(sql)) {
+    if (seg.kind !== 'code') continue;
+    for (let i = seg.start; i < seg.end; i++) {
+      if (sql[i] === ';') cuts.push(i);
     }
   }
-  return out.toUpperCase();
+
+  const statements: string[] = [];
+  let start = 0;
+  for (const cut of [...cuts, sql.length]) {
+    const piece = sql.slice(start, cut).trim();
+    if (piece && maskSql(piece).trim()) statements.push(piece);
+    start = cut + 1;
+  }
+  return statements;
 }
 
 /** Throws if the masked SQL holds more than one statement (a trailing ';' is fine). */

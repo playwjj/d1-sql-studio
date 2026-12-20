@@ -11,7 +11,8 @@ import {
   IndexWithColumns,
   ApiKeyInfo,
   ApiKeyRole,
-  KeyPermissions
+  KeyPermissions,
+  QueryResult
 } from '../types';
 
 // Re-export types for convenience
@@ -85,6 +86,17 @@ export class ApiClient {
     return this.request('/query', {
       method: 'POST',
       body: JSON.stringify({ sql, params }),
+    });
+  }
+
+  /**
+   * Runs a script of one or more statements as one transaction (POST /api/batch).
+   * If any statement fails, none is applied.
+   */
+  async executeBatch(sql: string): Promise<ApiResponse<QueryResult[]>> {
+    return this.request<QueryResult[]>('/batch', {
+      method: 'POST',
+      body: JSON.stringify({ sql }),
     });
   }
 

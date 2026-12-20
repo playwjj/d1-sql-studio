@@ -21,7 +21,7 @@
           {{ execTime }}
         </NText>
       </NSpace>
-      <NSpace v-if="result && result.results && result.results.length > 0">
+      <NSpace v-if="currentResult && currentResult.results.length > 0">
         <NDropdown :options="exportOptions" @select="handleExport">
           <NButton size="small" secondary>
             <template #icon><Download :size="13" /></template>
@@ -33,6 +33,7 @@
 
     <div class="editor-wrapper" :style="{ height: editorHeight + 'px' }">
       <SqlEditor
+        ref="editorRef"
         v-model="sql"
         :tables="tablesStore.tableList.map(t => t.name)"
         @execute="executeQuery"
@@ -45,7 +46,27 @@
 
     <div class="results-wrapper">
       <NAlert v-if="queryError" type="error" :title="queryError" style="margin: 12px 16px" />
-      <ResultsTable v-else-if="result" :result="result" :max-height="resultsMaxHeight" />
+      <ResultsTable v-else-if="results.length === 1" :result="results[0]" :max-height="resultsMaxHeight" />
+      <!-- A script: one tab per statement -->
+      <NTabs
+        v-else-if="results.length > 1"
+        v-model:value="activeResult"
+        type="line"
+        size="small"
+        :tabs-padding="16"
+        class="result-tabs"
+      >
+        <NTabPane
+          v-for="(r, i) in results"
+          :key="i"
+          :name="i"
+          :tab="tabLabel(r, i)"
+          display-directive="if"
+        >
+          <NText depth="3" class="statement-sql" :title="r.sql">{{ r.sql }}</NText>
+          <ResultsTable :result="r" :max-height="tabsMaxHeight" />
+        </NTabPane>
+      </NTabs>
       <NEmpty
         v-else
         description="Run a query to see results"
@@ -66,7 +87,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import {
-  NSpace, NButton, NText, NAlert, NEmpty, NDropdown,
+  NSpace, NButton, NText, NAlert, NEmpty, NDropdown, NTabs, NTabPane,
   type DropdownOption,
 } from 'naive-ui';
 import { Play, AlignLeft, History, Keyboard, Download, Code2 } from '@lucide/vue';
@@ -95,6 +116,8 @@ let dragStartY = 0;
 let dragStartHeight = 0;
 
 const resultsMaxHeight = computed(() => `calc(100vh - ${editorHeight.value + 101}px)`);
+// Batch results also show a tab bar and the statement text above the table
+const tabsMaxHeight = computed(() => `calc(100vh - ${editorHeight.value + 101 + 72}px)`);
 
 function startDrag(e: MouseEvent) {
   isDragging.value = true;
@@ -123,7 +146,11 @@ onUnmounted(() => {
 // ---
 
 const sql = ref('SELECT * FROM sqlite_master WHERE type = \'table\';');
-const result = ref<QueryResult | null>(null);
+const editorRef = ref<InstanceType<typeof SqlEditor> | null>(null);
+/** One result per statement of the last run */
+const results = ref<QueryResult[]>([]);
+const activeResult = ref(0);
+const currentResult = computed<QueryResult | null>(() => results.value[activeResult.value] ?? null);
 const queryError = ref('');
 const loading = ref(false);
 const execTime = ref('');
@@ -136,22 +163,35 @@ const exportOptions: DropdownOption[] = [
   { label: 'Copy as SQL INSERT', key: 'sql' },
 ];
 
+/** Runs the selected text, or the whole editor, as one transaction. */
 async function executeQuery() {
-  const query = sql.value.trim();
+  const selected = editorRef.value?.getSelectedText().trim() ?? '';
+  const query = selected || sql.value.trim();
   if (!query) return;
   loading.value = true;
   queryError.value = '';
-  result.value = null;
+  results.value = [];
+  activeResult.value = 0;
   const start = Date.now();
   try {
-    const res = await authStore.apiClient.executeQuery(query);
+    const res = await authStore.apiClient.executeBatch(query);
     const duration = `${Date.now() - start}ms`;
     execTime.value = duration;
-    if (res.success !== false) {
-      result.value = { results: res.data as Record<string, unknown>[] ?? [], meta: res.meta };
-      const rows = result.value.results?.length ?? 0;
+    if (res.success && res.data) {
+      results.value = res.data.map(r => ({ ...r, results: r.results ?? [] }));
+      // Show the last statement that returned rows (usually the SELECT the script builds up to)
+      const withRows = results.value.map((r, i) => (r.results.length > 0 ? i : -1)).filter(i => i >= 0);
+      activeResult.value = withRows.length ? withRows[withRows.length - 1] : results.value.length - 1;
+
+      const rows = currentResult.value?.results.length ?? 0;
       QueryHistoryManager.saveQuery(query, true, rows, duration);
-      notif.showToast({ message: `Query executed · ${rows} row${rows !== 1 ? 's' : ''} · ${duration}`, type: 'success' });
+      const count = results.value.length;
+      notif.showToast({
+        message: count === 1
+          ? `Query executed · ${rows} row${rows !== 1 ? 's' : ''} · ${duration}`
+          : `${count} statements executed in one transaction · ${duration}`,
+        type: 'success',
+      });
     } else {
       queryError.value = res.error ?? 'Query failed';
       QueryHistoryManager.saveQuery(query, false, undefined, duration, res.error);
@@ -167,6 +207,15 @@ async function executeQuery() {
   }
 }
 
+/** Tab title: number, statement verb, and rows or changes */
+function tabLabel(r: QueryResult, i: number): string {
+  const verb = (r.sql ?? '').replace(/^(\s*(--[^\n]*\n|\/\*[\s\S]*?\*\/))*\s*/, '').split(/\s+/)[0]?.toUpperCase() || 'SQL';
+  const detail = r.results.length > 0
+    ? `${r.results.length} row${r.results.length !== 1 ? 's' : ''}`
+    : `${r.meta?.changes ?? 0} change${r.meta?.changes !== 1 ? 's' : ''}`;
+  return `${i + 1}. ${verb} · ${detail}`;
+}
+
 function formatSQL() {
   try {
     sql.value = formatSQLQuery(sql.value, { language: 'sql', tabWidth: 2, keywordCase: 'upper' });
@@ -180,11 +229,13 @@ function loadFromHistory(query: string) {
   showHistory.value = false;
 }
 
+/** Exports the result shown: the only one, or the active tab's */
 async function handleExport(key: string) {
-  if (!result.value?.results?.length) return;
-  if (key === 'csv') handleExportCSV(result.value.results, 'query_results.csv');
-  else if (key === 'json') handleExportJSON(result.value.results, 'query_results.json');
-  else if (key === 'sql') await handleCopySQLInserts(result.value.results, 'query_results');
+  const rows = currentResult.value?.results;
+  if (!rows?.length) return;
+  if (key === 'csv') handleExportCSV(rows, 'query_results.csv');
+  else if (key === 'json') handleExportJSON(rows, 'query_results.json');
+  else if (key === 'sql') await handleCopySQLInserts(rows, 'query_results');
 }
 
 onMounted(() => {
@@ -253,6 +304,20 @@ onMounted(() => {
   flex: 1;
   overflow: hidden;
   min-height: 0;
+}
+
+.result-tabs {
+  height: 100%;
+}
+
+.statement-sql {
+  display: block;
+  padding: 6px 16px 0;
+  font-family: monospace;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .query-view.dragging {

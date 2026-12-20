@@ -1,4 +1,4 @@
-import { Env, TableInfo, ColumnInfo, JoinQueryRequest, JoinConfig, IndexInfo, IndexColumn, CreateIndexRequest } from './types';
+import { Env, BatchStatement, TableInfo, ColumnInfo, JoinQueryRequest, JoinConfig, IndexInfo, IndexColumn, CreateIndexRequest } from './types';
 import { validateIdentifier, validateIdentifiers, quoteIdentifier, validateRowData, validatePagination, validateColumnType, validateColumnConstraints, ValidationError } from './security';
 
 // No in-process schema cache: each Worker isolate would hold its own copy, so a
@@ -37,6 +37,19 @@ export class D1Manager {
     }
 
     return await stmt.all();
+  }
+
+  /**
+   * Runs statements with D1 batch(): sequentially, as one transaction. If any
+   * statement fails, D1 rolls back the whole batch and the call throws.
+   * Statements must already be validated by the caller.
+   */
+  async executeBatch(statements: BatchStatement[]) {
+    const prepared = statements.map(({ sql, params }) => {
+      const stmt = this.db.prepare(sql);
+      return params && params.length > 0 ? stmt.bind(...params) : stmt;
+    });
+    return await this.db.batch(prepared);
   }
 
   async getTableData(

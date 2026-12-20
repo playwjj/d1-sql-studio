@@ -8,8 +8,10 @@
     <div class="results-header">
       <NText depth="3" style="font-size: 12px">
         {{ result.results?.length ?? 0 }} row{{ (result.results?.length ?? 0) !== 1 ? 's' : '' }}
-        <template v-if="result.meta?.duration"> · {{ result.meta.duration }}</template>
         <template v-if="result.meta?.changes"> · {{ result.meta.changes }} change{{ result.meta.changes !== 1 ? 's' : '' }}</template>
+        <template v-if="result.meta?.duration !== undefined"> · {{ formatDuration(result.meta.duration) }}</template>
+        <template v-if="result.meta?.rows_read !== undefined"> · {{ result.meta.rows_read }} read</template>
+        <template v-if="result.meta?.rows_written"> · {{ result.meta.rows_written }} written</template>
       </NText>
     </div>
 
@@ -47,6 +49,11 @@ import NullValue from '@/components/shared/NullValue.vue';
 const props = defineProps<{ result: QueryResult; maxHeight?: string }>();
 
 const notif = useNotificationStore();
+
+/** D1 reports SQL execution time in milliseconds */
+function formatDuration(ms: number): string {
+  return ms < 1 ? '<1ms SQL' : `${Math.round(ms)}ms SQL`;
+}
 const showExpandModal = ref(false);
 const expandedCell = ref<{ col: string; value: string } | null>(null);
 

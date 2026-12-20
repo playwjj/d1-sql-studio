@@ -1,9 +1,23 @@
-import { Env, ApiResponse, JoinQueryRequest, CreateIndexRequest, AuthContext } from './types';
+import { Env, ApiResponse, JoinQueryRequest, CreateIndexRequest, AuthContext, BatchStatement, BatchStatementResult } from './types';
 import { ForbiddenError, requireAdmin, requireTableAccess, requireQueryPermission, requireSafeJoinSql, filterTables } from './permissions';
 import { D1Manager } from './db';
 import { createApiKey, listApiKeys, deleteApiKey, hasAnyApiKeys } from './apikeys';
-import { validateSQLStatement, validateCreateTableStatement, ValidationError } from './security';
+import { validateSQLStatement, validateCreateTableStatement, splitSqlStatements, ValidationError } from './security';
 import { safeJsonStringify } from './utils';
+
+/** Most statements one POST /api/batch may run */
+const MAX_BATCH_STATEMENTS = 100;
+
+/** The D1 result metadata the API reports */
+function resultMeta(meta?: Partial<D1Meta>) {
+  return {
+    changes: meta?.changes,
+    last_row_id: meta?.last_row_id,
+    duration: meta?.duration,
+    rows_read: meta?.rows_read,
+    rows_written: meta?.rows_written,
+  };
+}
 
 export class Router {
   private dbManager: D1Manager;
@@ -69,6 +83,10 @@ export class Router {
 
       if (method === 'POST' && path === '/api/query') {
         return await this.executeQuery(request);
+      }
+
+      if (method === 'POST' && path === '/api/batch') {
+        return await this.executeBatch(request);
       }
 
       if (method === 'POST' && path === '/api/join') {
@@ -208,8 +226,73 @@ export class Router {
     return this.jsonResponse({
       success: true,
       data: d1Result.results,
-      meta: { changes: d1Result.meta?.changes, last_row_id: d1Result.meta?.last_row_id },
+      meta: resultMeta(d1Result.meta),
     });
+  }
+
+  /**
+   * POST /api/batch — runs several statements as one transaction.
+   * Body: { sql: "stmt; stmt; ..." } (split on ';' outside literals and comments)
+   *   or  { statements: [ "stmt" | { sql, params? }, ... ] }
+   * Every statement is checked like /api/query before anything runs. If one
+   * fails while running, D1 rolls the whole batch back.
+   */
+  private async executeBatch(request: Request): Promise<Response> {
+    const body = await request.json<{ sql?: unknown; statements?: unknown }>();
+
+    let statements: BatchStatement[];
+    if (body?.statements !== undefined) {
+      if (!Array.isArray(body.statements)) {
+        throw new ValidationError('Invalid statements: must be an array');
+      }
+      statements = body.statements.map((item: unknown, i: number) => {
+        if (typeof item === 'string') return { sql: item };
+        const stmt = item as { sql?: unknown; params?: unknown };
+        if (!stmt || typeof stmt.sql !== 'string') {
+          throw new ValidationError(`Invalid statement ${i + 1}: expected a string or { sql, params? }`);
+        }
+        if (stmt.params !== undefined && !Array.isArray(stmt.params)) {
+          throw new ValidationError(`Invalid statement ${i + 1}: params must be an array`);
+        }
+        return { sql: stmt.sql, params: stmt.params as unknown[] | undefined };
+      });
+    } else if (typeof body?.sql === 'string') {
+      statements = splitSqlStatements(body.sql).map(sql => ({ sql }));
+    } else {
+      throw new ValidationError('Provide sql (a script) or statements (an array)');
+    }
+
+    if (statements.length === 0) {
+      throw new ValidationError('No SQL statements to run');
+    }
+    if (statements.length > MAX_BATCH_STATEMENTS) {
+      throw new ValidationError(`Too many statements: ${statements.length} (max ${MAX_BATCH_STATEMENTS})`);
+    }
+
+    // Check everything before running anything
+    statements.forEach(({ sql }, i) => {
+      try {
+        validateSQLStatement(sql);
+        requireQueryPermission(this.ctx, sql);
+      } catch (error: any) {
+        if (statements.length > 1) error.message = `Statement ${i + 1}: ${error.message}`;
+        throw error;
+      }
+    });
+
+    let d1Results: D1Result[];
+    try {
+      d1Results = await this.dbManager.executeBatch(statements);
+    } catch (error: any) {
+      throw new Error(`${error.message} — the batch was rolled back, no statement was applied`);
+    }
+
+    const data: BatchStatementResult[] = d1Results.map((r, i) => ({
+      sql: statements[i].sql,
+      results: r.results ?? [],
+      meta: resultMeta(r.meta),
+    }));
+    return this.jsonResponse({ success: true, data });
   }
 
   private async executeJoinQuery(request: Request): Promise<Response> {

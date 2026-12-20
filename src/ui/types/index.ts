@@ -96,8 +96,20 @@ export interface ResponseMeta {
  * Query execution result
  */
 export interface QueryResult {
+  /** The statement that produced this result (batch results) */
+  sql?: string;
   results: RowData[];
-  meta?: ResponseMeta;
+  meta?: QueryMeta;
+}
+
+/** D1 execution metadata for one statement */
+export interface QueryMeta {
+  changes?: number;
+  last_row_id?: number | string;
+  /** SQL execution time reported by D1, in milliseconds */
+  duration?: number;
+  rows_read?: number;
+  rows_written?: number;
 }
 
 /**

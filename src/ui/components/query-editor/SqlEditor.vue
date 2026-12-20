@@ -81,6 +81,17 @@ onMounted(() => {
   });
 });
 
+/** The selected text, or '' when nothing is selected */
+function getSelectedText(): string {
+  if (!view) return '';
+  return view.state.selection.ranges
+    .filter(r => !r.empty)
+    .map(r => view!.state.sliceDoc(r.from, r.to))
+    .join('\n');
+}
+
+defineExpose({ getSelectedText });
+
 onUnmounted(() => {
   view?.destroy();
   view = null;

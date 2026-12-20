@@ -18,7 +18,7 @@ import { NModal, NList, NListItem, NTag, NButton } from 'naive-ui';
 const show = defineModel<boolean>('show', { default: false });
 
 const shortcuts = [
-  { key: 'Ctrl+Enter / ⌘+Enter', description: 'Execute query' },
+  { key: 'Ctrl+Enter / ⌘+Enter', description: 'Run all statements, or only the selected text' },
   { key: 'Ctrl+K / ⌘+K', description: 'Format SQL' },
   { key: 'Ctrl+H / ⌘+H', description: 'Show query history' },
   { key: 'Ctrl+Z / ⌘+Z', description: 'Undo' },

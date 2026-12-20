@@ -29,7 +29,7 @@ D1 SQL Studio bridges that gap with a single, self-hosted Worker that exposes yo
 - 🎨 **Professional UI** - Built with Vue 3 + Naive UI for a tooling-grade experience
 - 📊 **Table Management** - Create, view, and delete tables with a visual builder and SQL editor
 - 📝 **Data Browser** - Browse and manage table data with pagination, sorting, and search
-- ⚡ **SQL Query Editor** - Execute custom SQL with CodeMirror 6, syntax highlighting, and autocompletion
+- ⚡ **SQL Query Editor** - Execute custom SQL with CodeMirror 6, syntax highlighting, and autocompletion; run multi-statement scripts as one transaction
 - 🗂️ **Query History** - Persistent query history with search and filter
 - 🔐 **Secure Authentication** - Multi-user API key management with KV storage
 - 🎯 **Visual Table Builder** - Build table schemas with a GUI — real-time SQL preview
@@ -340,6 +340,31 @@ Content-Type: application/json
 **Allowed statements:** `SELECT`, `WITH`, `VALUES`, `EXPLAIN`, `PRAGMA`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `CREATE [UNIQUE] INDEX`, `DROP INDEX` — further limited by the key's role (see [Key Permissions](#key-permissions)).
 
 **Security:** parameterized queries, multiple statements blocked, table/view/trigger DDL not allowed via this endpoint.
+
+### Execute a Batch (Transaction)
+```bash
+POST /api/batch
+Content-Type: application/json
+
+# A script: split on ';' outside strings, identifiers and comments
+{ "sql": "INSERT INTO users(name) VALUES ('a'); UPDATE stats SET n = n + 1; SELECT * FROM users" }
+
+# Or explicit statements, each with optional params
+{ "statements": [
+    { "sql": "INSERT INTO users(name) VALUES (?)", "params": ["a"] },
+    "UPDATE stats SET n = n + 1"
+] }
+```
+
+Runs up to 100 statements with D1 `batch()`, in order, as **one transaction**: if any statement fails, none is applied. Every statement is checked like `/api/query` (allowed statement types and the key's permissions) before anything runs. The response holds one entry per statement:
+
+```json
+{ "success": true, "data": [
+  { "sql": "INSERT ...", "results": [], "meta": { "changes": 1, "last_row_id": 7, "duration": 0.3, "rows_read": 0, "rows_written": 1 } }
+] }
+```
+
+The SQL editor in the UI uses this endpoint: a script shows one result tab per statement, and Ctrl+Enter with text selected runs only the selection.
 
 ### Multi-Table Join Query
 

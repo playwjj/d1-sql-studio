@@ -15,6 +15,29 @@ export interface ApiResponse<T = any> {
     total?: number;
     changes?: number;
     last_row_id?: number;
+    /** SQL execution time reported by D1, in milliseconds */
+    duration?: number;
+    rows_read?: number;
+    rows_written?: number;
+  };
+}
+
+/** One statement of a POST /api/batch request */
+export interface BatchStatement {
+  sql: string;
+  params?: unknown[];
+}
+
+/** Result of one statement in a batch, in request order */
+export interface BatchStatementResult {
+  sql: string;
+  results: unknown[];
+  meta: {
+    changes?: number;
+    last_row_id?: number;
+    duration?: number;
+    rows_read?: number;
+    rows_written?: number;
   };
 }
 
