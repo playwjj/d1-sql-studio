@@ -39,14 +39,6 @@ const DANGEROUS_PATTERNS = [
 ];
 
 /**
- * Allowed SQL statement types for executeQuery
- * Allows read operations (SELECT, PRAGMA) and write operations (INSERT, UPDATE, DELETE)
- * Allows index management (CREATE INDEX, DROP INDEX)
- * Still blocks dangerous schema changes (CREATE TABLE, DROP TABLE, ALTER, TRUNCATE)
- */
-const ALLOWED_SQL_STATEMENTS = ['SELECT', 'PRAGMA', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'DROP'];
-
-/**
  * Validates a SQL identifier (table name, column name, etc.)
  * Prevents SQL injection by ensuring only safe characters
  *
@@ -60,17 +52,17 @@ const ALLOWED_SQL_STATEMENTS = ['SELECT', 'PRAGMA', 'INSERT', 'UPDATE', 'DELETE'
  */
 export function validateIdentifier(identifier: string, type: string = 'identifier'): void {
   if (!identifier || typeof identifier !== 'string') {
-    throw new Error(`Invalid ${type}: must be a non-empty string`);
+    throw new ValidationError(`Invalid ${type}: must be a non-empty string`);
   }
 
   // Check length (SQLite max identifier length is 64KB, but we limit to reasonable size)
   if (identifier.length > 128) {
-    throw new Error(`Invalid ${type}: exceeds maximum length of 128 characters`);
+    throw new ValidationError(`Invalid ${type}: exceeds maximum length of 128 characters`);
   }
 
   // Check pattern - only letters, numbers, and underscores
   if (!IDENTIFIER_PATTERN.test(identifier)) {
-    throw new Error(`Invalid ${type}: must contain only letters, numbers, and underscores, and start with a letter or underscore`);
+    throw new ValidationError(`Invalid ${type}: must contain only letters, numbers, and underscores, and start with a letter or underscore`);
   }
 
   // SQL keywords are now ALLOWED because we use quoteIdentifier() everywhere
@@ -79,7 +71,7 @@ export function validateIdentifier(identifier: string, type: string = 'identifie
   // Check for dangerous patterns (injection attempts)
   for (const pattern of DANGEROUS_PATTERNS) {
     if (pattern.test(identifier)) {
-      throw new Error(`Invalid ${type}: contains potentially dangerous characters`);
+      throw new ValidationError(`Invalid ${type}: contains potentially dangerous characters`);
     }
   }
 }
@@ -93,7 +85,7 @@ export function validateIdentifier(identifier: string, type: string = 'identifie
  */
 export function validateIdentifiers(identifiers: string[], type: string = 'identifier'): void {
   if (!Array.isArray(identifiers) || identifiers.length === 0) {
-    throw new Error(`Invalid ${type}s: must be a non-empty array`);
+    throw new ValidationError(`Invalid ${type}s: must be a non-empty array`);
   }
 
   for (const identifier of identifiers) {
@@ -115,87 +107,261 @@ export function quoteIdentifier(identifier: string): string {
 }
 
 /**
- * Validates a SQL statement to ensure it's safe to execute
- * Allows: SELECT, PRAGMA, INSERT, UPDATE, DELETE, CREATE INDEX, DROP INDEX
- * Blocks: CREATE TABLE, DROP TABLE, ALTER, TRUNCATE, and other dangerous DDL/admin commands
+ * Error raised for invalid client input. The router maps it to HTTP 400.
+ */
+export class ValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ValidationError';
+  }
+}
+
+/**
+ * Returns a copy of `sql` in which string literals, quoted identifiers and
+ * comments can no longer be mistaken for SQL keywords or separators:
+ * - '...'  -> ''      (string literal, '' escapes honoured)
+ * - "..."  -> ""      (quoted identifier, "" escapes honoured)
+ * - `...`  -> ``      [ ... ] -> []
+ * - -- ... and block comments -> a single space
+ * The result is upper-cased so keyword checks can be case-sensitive.
+ * @throws ValidationError on an unterminated literal, identifier or block comment
+ */
+export function maskSql(sql: string): string {
+  let out = '';
+  let i = 0;
+  const n = sql.length;
+
+  const skipQuoted = (quote: string) => {
+    // i points at the opening quote
+    i++;
+    while (i < n) {
+      if (sql[i] === quote) {
+        if (quote !== ']' && sql[i + 1] === quote) { i += 2; continue; }
+        i++;
+        return;
+      }
+      i++;
+    }
+    throw new ValidationError('Invalid SQL: unterminated quoted string or identifier');
+  };
+
+  while (i < n) {
+    const c = sql[i];
+    if (c === "'" || c === '"' || c === '`') {
+      skipQuoted(c);
+      out += c + c;
+    } else if (c === '[') {
+      const close = sql.indexOf(']', i + 1);
+      if (close === -1) throw new ValidationError('Invalid SQL: unterminated [identifier]');
+      i = close + 1;
+      out += '[]';
+    } else if (c === '-' && sql[i + 1] === '-') {
+      while (i < n && sql[i] !== '\n') i++;
+      out += ' ';
+    } else if (c === '/' && sql[i + 1] === '*') {
+      const close = sql.indexOf('*/', i + 2);
+      if (close === -1) throw new ValidationError('Invalid SQL: unterminated block comment');
+      i = close + 2;
+      out += ' ';
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out.toUpperCase();
+}
+
+/** Throws if the masked SQL holds more than one statement (a trailing ';' is fine). */
+function assertSingleStatement(masked: string): void {
+  const body = masked.trim().replace(/;\s*$/, '');
+  if (body.includes(';')) {
+    throw new ValidationError('SQL statement not allowed: multiple statements detected. Only single queries are permitted.');
+  }
+}
+
+/** Statement types /api/query accepts (first keyword). */
+const ALLOWED_SQL_STATEMENTS = ['SELECT', 'WITH', 'VALUES', 'EXPLAIN', 'PRAGMA', 'INSERT', 'REPLACE', 'UPDATE', 'DELETE', 'CREATE', 'DROP'];
+
+/** Patterns blocked anywhere in a /api/query statement (checked on masked SQL). */
+const BLOCKED_PATTERNS: Array<[RegExp, string]> = [
+  [/\bALTER\b/, "contains dangerous keyword 'ALTER'"],
+  [/\bATTACH\b/, "contains dangerous keyword 'ATTACH'"],
+  [/\bDETACH\b/, "contains dangerous keyword 'DETACH'"],
+  [/\bVACUUM\b/, "contains dangerous keyword 'VACUUM'"],
+  [/\b(CREATE|DROP)\s+((TEMP|TEMPORARY|VIRTUAL)\s+)?(TABLE|VIEW|TRIGGER|DATABASE)\b/, 'CREATE/DROP of tables, views or triggers is not permitted. Use the UI or API for table/view management.'],
+];
+
+/**
+ * Validates a SQL statement for /api/query.
+ * Allows: SELECT, WITH (CTE), VALUES, EXPLAIN, PRAGMA, INSERT, REPLACE, UPDATE, DELETE,
+ *         CREATE [UNIQUE] INDEX, DROP INDEX
+ * Blocks: CREATE/DROP TABLE|VIEW|TRIGGER, ALTER, ATTACH, DETACH, VACUUM, multiple statements
  *
- * @param sql - The SQL statement to validate
- * @throws Error if SQL is not allowed
+ * Keyword checks run on masked SQL, so string literals such as 'a;b' or '--'
+ * and quoted identifiers such as "alter" are not mistaken for SQL.
+ *
+ * @throws ValidationError if SQL is not allowed
  */
 export function validateSQLStatement(sql: string): void {
   if (!sql || typeof sql !== 'string') {
-    throw new Error('Invalid SQL: must be a non-empty string');
+    throw new ValidationError('Invalid SQL: must be a non-empty string');
   }
 
-  // Trim and get first word
-  const trimmed = sql.trim();
-  const firstWord = trimmed.split(/\s+/)[0].toUpperCase();
+  const masked = maskSql(sql);
+  const words = masked.trim().split(/[\s(]+/).filter(Boolean);
+  const firstWord = words[0] ?? '';
 
-  // Check if it's an allowed statement type
   if (!ALLOWED_SQL_STATEMENTS.includes(firstWord)) {
-    throw new Error(`SQL statement not allowed: only SELECT, PRAGMA, INSERT, UPDATE, DELETE, CREATE INDEX, DROP INDEX queries are permitted. Received: ${firstWord}`);
+    throw new ValidationError(`SQL statement not allowed: only SELECT, WITH, VALUES, EXPLAIN, PRAGMA, INSERT, REPLACE, UPDATE, DELETE, CREATE INDEX, DROP INDEX queries are permitted. Received: ${firstWord || '(empty)'}`);
   }
 
-  // Special handling for CREATE and DROP - only allow INDEX operations
   if (firstWord === 'CREATE') {
-    const secondWord = trimmed.split(/\s+/)[1]?.toUpperCase();
-    if (secondWord !== 'INDEX' && secondWord !== 'UNIQUE') {
-      throw new Error('SQL statement not allowed: only CREATE INDEX and CREATE UNIQUE INDEX are permitted. Use the UI or API for other schema changes.');
+    const isIndex = words[1] === 'INDEX' || (words[1] === 'UNIQUE' && words[2] === 'INDEX');
+    if (!isIndex) {
+      throw new ValidationError('SQL statement not allowed: only CREATE INDEX and CREATE UNIQUE INDEX are permitted. Use the UI or API for other schema changes.');
     }
-    // For CREATE UNIQUE INDEX, check third word
-    if (secondWord === 'UNIQUE') {
-      const thirdWord = trimmed.split(/\s+/)[2]?.toUpperCase();
-      if (thirdWord !== 'INDEX') {
-        throw new Error('SQL statement not allowed: only CREATE UNIQUE INDEX is permitted after CREATE UNIQUE.');
+  }
+
+  if (firstWord === 'DROP' && words[1] !== 'INDEX') {
+    throw new ValidationError('SQL statement not allowed: only DROP INDEX is permitted. Use the UI or API for other schema changes.');
+  }
+
+  for (const [pattern, message] of BLOCKED_PATTERNS) {
+    if (pattern.test(masked)) {
+      throw new ValidationError(`SQL statement not allowed: ${message}`);
+    }
+  }
+
+  assertSingleStatement(masked);
+}
+
+/**
+ * Validates a statement for POST /api/tables: a single CREATE TABLE.
+ * @throws ValidationError if SQL is not allowed
+ */
+export function validateCreateTableStatement(sql: string): void {
+  if (!sql || typeof sql !== 'string') {
+    throw new ValidationError('Invalid SQL: must be a non-empty string');
+  }
+
+  const masked = maskSql(sql);
+  if (!/^\s*CREATE\s+TABLE\b/.test(masked)) {
+    throw new ValidationError('Only CREATE TABLE statements are allowed');
+  }
+
+  assertSingleStatement(masked);
+
+  // ON DELETE / ON UPDATE actions are legitimate FOREIGN KEY syntax
+  const withoutFkActions = masked
+    .replace(/\bON\s+(DELETE|UPDATE)\s+(CASCADE|RESTRICT|SET\s+NULL|SET\s+DEFAULT|NO\s+ACTION)\b/g, '');
+
+  for (const keyword of ['DROP', 'DELETE', 'INSERT', 'UPDATE', 'ALTER', 'ATTACH', 'DETACH']) {
+    if (new RegExp(`\\b${keyword}\\b`).test(withoutFkActions)) {
+      throw new ValidationError(`CREATE TABLE statement cannot contain SQL command: ${keyword}`);
+    }
+  }
+}
+
+/**
+ * Validates a column type for ALTER TABLE ADD COLUMN.
+ * Accepts a SQLite storage class, optionally with a size, e.g. TEXT, NUMERIC(10,2).
+ * @returns the normalised (upper-case, trimmed) type
+ */
+export function validateColumnType(columnType: string): string {
+  const normalised = typeof columnType === 'string' ? columnType.trim().toUpperCase() : '';
+  if (!/^(INTEGER|TEXT|REAL|BLOB|NUMERIC)(\s*\(\s*\d+\s*(,\s*\d+\s*)?\))?$/.test(normalised)) {
+    throw new ValidationError(`Invalid column type: ${columnType}. Must be one of: INTEGER, TEXT, REAL, BLOB, NUMERIC`);
+  }
+  return normalised;
+}
+
+/**
+ * Validates column constraints for ALTER TABLE ADD COLUMN against a small grammar,
+ * so the text cannot carry other SQL. Accepted clauses, in any order:
+ *   NOT NULL | NULL | UNIQUE
+ *   DEFAULT <number | 'string' | NULL | TRUE | FALSE | CURRENT_TIMESTAMP | CURRENT_DATE | CURRENT_TIME>
+ *   COLLATE BINARY | NOCASE | RTRIM
+ *   REFERENCES table [(column)] [ON DELETE|UPDATE action]...
+ * @returns the constraints, trimmed ('' when none)
+ */
+export function validateColumnConstraints(constraints?: string): string {
+  if (constraints === undefined || constraints === null) return '';
+  if (typeof constraints !== 'string') {
+    throw new ValidationError('Invalid constraints: must be a string');
+  }
+  const text = constraints.trim();
+  if (!text) return '';
+  if (text.length > 500) {
+    throw new ValidationError('Invalid constraints: too long');
+  }
+
+  // Tokenise: string literal | number | word | ( | ) | ,
+  const tokens: string[] = [];
+  const tokenRe = /\s*('(?:[^']|'')*'|[-+]?\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_]*|[(),])/y;
+  let pos = 0;
+  while (pos < text.length) {
+    tokenRe.lastIndex = pos;
+    const m = tokenRe.exec(text);
+    if (!m) {
+      if (/^\s*$/.test(text.slice(pos))) break;
+      throw new ValidationError(`Invalid constraints: unexpected input near "${text.slice(pos).trim().slice(0, 20)}"`);
+    }
+    tokens.push(m[1]);
+    pos = tokenRe.lastIndex;
+  }
+
+  const fail = (msg: string): never => { throw new ValidationError(`Invalid constraints: ${msg}`); };
+  let i = 0;
+  const peek = () => tokens[i]?.toUpperCase();
+  const next = () => tokens[i++];
+  const expect = (word: string) => { if (peek() !== word) fail(`expected ${word}`); i++; };
+  const isIdent = (t?: string) => !!t && IDENTIFIER_PATTERN.test(t);
+
+  while (i < tokens.length) {
+    const word = peek();
+    if (word === 'NOT') {
+      i++; expect('NULL');
+    } else if (word === 'NULL' || word === 'UNIQUE') {
+      i++;
+    } else if (word === 'DEFAULT') {
+      i++;
+      const value = next();
+      if (value === undefined) fail('DEFAULT needs a value');
+      const upper = value.toUpperCase();
+      const ok = /^'(?:[^']|'')*'$/.test(value)
+        || /^[-+]?\d+(?:\.\d+)?$/.test(value)
+        || ['NULL', 'TRUE', 'FALSE', 'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME'].includes(upper);
+      if (!ok) fail(`unsupported DEFAULT value ${value}`);
+    } else if (word === 'COLLATE') {
+      i++;
+      if (!['BINARY', 'NOCASE', 'RTRIM'].includes(peek() ?? '')) fail('COLLATE must be BINARY, NOCASE or RTRIM');
+      i++;
+    } else if (word === 'REFERENCES') {
+      i++;
+      if (!isIdent(tokens[i])) fail('REFERENCES needs a table name');
+      i++;
+      if (tokens[i] === '(') {
+        i++;
+        if (!isIdent(tokens[i])) fail('REFERENCES needs a column name');
+        i++;
+        expect(')');
       }
+      while (peek() === 'ON') {
+        i++;
+        if (peek() !== 'DELETE' && peek() !== 'UPDATE') fail('expected DELETE or UPDATE after ON');
+        i++;
+        const action = peek();
+        if (action === 'CASCADE' || action === 'RESTRICT') { i++; }
+        else if (action === 'SET') { i++; if (peek() !== 'NULL' && peek() !== 'DEFAULT') fail('expected NULL or DEFAULT after SET'); i++; }
+        else if (action === 'NO') { i++; expect('ACTION'); }
+        else fail('unsupported ON DELETE/UPDATE action');
+      }
+    } else {
+      fail(`unsupported clause ${tokens[i]}`);
     }
   }
 
-  if (firstWord === 'DROP') {
-    const secondWord = trimmed.split(/\s+/)[1]?.toUpperCase();
-    if (secondWord !== 'INDEX') {
-      throw new Error('SQL statement not allowed: only DROP INDEX is permitted. Use the UI or API for other schema changes.');
-    }
-  }
-
-  // Check for dangerous schema modification keywords (exclude CREATE INDEX and DROP INDEX)
-  // These are still blocked even within allowed statements
-  const dangerousKeywords = ['ALTER', 'TRUNCATE', 'EXEC', 'EXECUTE', 'ATTACH', 'DETACH'];
-
-  // Remove quoted identifiers and string literals to check for dangerous patterns
-  let sqlWithoutQuotedContent = sql
-    .replace(/"[^"]*"/g, '""')  // Remove double-quoted identifiers
-    .replace(/'[^']*'/g, "''")  // Remove single-quoted string literals
-    .replace(/`[^`]*`/g, '``')  // Remove backtick-quoted identifiers
-    .toUpperCase();
-
-  for (const keyword of dangerousKeywords) {
-    // Use word boundary regex to match whole words only
-    const keywordPattern = new RegExp(`\\b${keyword}\\b`);
-    if (keywordPattern.test(sqlWithoutQuotedContent)) {
-      throw new Error(`SQL statement not allowed: contains dangerous keyword '${keyword}'`);
-    }
-  }
-
-  // Additional check: Block CREATE TABLE, DROP TABLE, CREATE VIEW, DROP VIEW, etc.
-  const blockedCreateDrop = ['TABLE', 'VIEW', 'TRIGGER', 'DATABASE'];
-  for (const keyword of blockedCreateDrop) {
-    const pattern = new RegExp(`\\b(CREATE|DROP)\\s+${keyword}\\b`, 'i');
-    if (pattern.test(sqlWithoutQuotedContent)) {
-      throw new Error(`SQL statement not allowed: CREATE/DROP ${keyword} is not permitted. Use the UI or API for table/view management.`);
-    }
-  }
-
-  // Check for multiple statements (semicolon not at the end)
-  const statements = sql.split(';').filter(s => s.trim());
-  if (statements.length > 1) {
-    throw new Error('SQL statement not allowed: multiple statements detected. Only single queries are permitted.');
-  }
-
-  // Check for SQL comments (can be used to hide malicious code)
-  if (/--/.test(sql) || /\/\*/.test(sql) || /\*\//.test(sql)) {
-    throw new Error('SQL statement not allowed: comments are not permitted');
-  }
+  return text;
 }
 
 /**
@@ -206,12 +372,12 @@ export function validateSQLStatement(sql: string): void {
  */
 export function validateRowData(data: Record<string, any>): void {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    throw new Error('Invalid data: must be an object');
+    throw new ValidationError('Invalid data: must be an object');
   }
 
   const keys = Object.keys(data);
   if (keys.length === 0) {
-    throw new Error('Invalid data: must contain at least one field');
+    throw new ValidationError('Invalid data: must contain at least one field');
   }
 
   // Validate column names
@@ -219,7 +385,7 @@ export function validateRowData(data: Record<string, any>): void {
 
   // Validate that we don't have too many columns (prevent DoS)
   if (keys.length > 100) {
-    throw new Error('Invalid data: too many columns (max 100)');
+    throw new ValidationError('Invalid data: too many columns (max 100)');
   }
 }
 

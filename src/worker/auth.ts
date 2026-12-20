@@ -1,30 +1,26 @@
 import { Env } from './types';
 import { validateApiKey } from './apikeys';
 
-// Default API key for development - CHANGE THIS in production via environment variables
-const DEFAULT_API_KEY = 'dev-api-key-change-in-production';
-
-export async function authenticate(request: Request, env: Env): Promise<boolean> {
-  const authHeader = request.headers.get('Authorization');
-
-  if (!authHeader) {
-    return false;
-  }
-
-  const token = authHeader.replace('Bearer ', '');
-
-  // Try KV-based validation first
-  if (env.API_KEYS) {
-    return await validateApiKey(env, token);
-  }
-
-  // Fallback to environment variable
-  const apiKey = env.API_KEY || DEFAULT_API_KEY;
-  return token === apiKey;
+/**
+ * Extracts the token from an `Authorization: Bearer <token>` header.
+ * Returns null when the header is missing or not a Bearer token.
+ */
+export function getBearerToken(request: Request): string | null {
+  const header = request.headers.get('Authorization');
+  if (!header) return null;
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  return match ? match[1] : null;
 }
 
-export function getApiKey(env: Env): string {
-  return env.API_KEY || DEFAULT_API_KEY;
+/**
+ * Checks the request's API key: against KV when API_KEYS is bound, otherwise
+ * against the API_KEY secret. With neither configured every request is refused;
+ * there is no built-in default key.
+ */
+export async function authenticate(request: Request, env: Env): Promise<boolean> {
+  const token = getBearerToken(request);
+  if (!token) return false;
+  return validateApiKey(env, token);
 }
 
 export function corsHeaders(request?: Request) {

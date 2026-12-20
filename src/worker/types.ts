@@ -1,6 +1,6 @@
 export interface Env {
   DB: D1Database;
-  API_KEY?: string; // Optional: defaults to 'dev-api-key-change-in-production' if not set
+  API_KEY?: string; // Optional: single key used only when the API_KEYS KV namespace is not bound
   API_KEYS?: KVNamespace; // For storing multiple API keys
   ASSETS: Fetcher; // For Workers Assets
 }
@@ -13,6 +13,8 @@ export interface ApiResponse<T = any> {
     page?: number;
     limit?: number;
     total?: number;
+    changes?: number;
+    last_row_id?: number;
   };
 }
 

@@ -7,10 +7,24 @@ interface CachedApiKey {
 }
 
 const apiKeyCache = new Map<string, CachedApiKey>();
-const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+// Kept short: the cache lives per isolate, so a key revoked through one isolate
+// stays usable on others until their entry expires
+const CACHE_TTL = 60 * 1000; // 1 minute
 
 // Note: Cache cleanup is not needed in Workers - instances restart periodically
 // and stale entries are ignored during TTL check
+
+// Constant-time string comparison, so response timing does not leak the key
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < Math.max(ab.length, bb.length); i++) {
+    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  }
+  return diff === 0;
+}
 
 // Generate a random API key
 export function generateApiKey(): string {
@@ -59,8 +73,8 @@ export async function createApiKey(env: Env, name: string, description?: string)
 // Validate an API key with caching (read-only, no KV writes)
 export async function validateApiKey(env: Env, key: string): Promise<boolean> {
   if (!env.API_KEYS) {
-    // Fallback to environment variable if KV not bound
-    return key === (env.API_KEY || 'dev-api-key-change-in-production');
+    // Fallback to the API_KEY secret when KV is not bound. No secret, no access.
+    return !!env.API_KEY && timingSafeEqual(key, env.API_KEY);
   }
 
   const now = Date.now();

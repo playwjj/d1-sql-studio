@@ -1,7 +1,7 @@
 import { Env, ApiResponse, JoinQueryRequest, CreateIndexRequest } from './types';
 import { D1Manager } from './db';
 import { createApiKey, listApiKeys, deleteApiKey, hasAnyApiKeys } from './apikeys';
-import { validateSQLStatement } from './security';
+import { validateSQLStatement, validateCreateTableStatement, ValidationError } from './security';
 import { safeJsonStringify } from './utils';
 
 export class Router {
@@ -162,18 +162,20 @@ export class Router {
 
       return this.jsonResponse({ success: false, error: 'Not found' }, 404);
     } catch (error: any) {
-      return this.jsonResponse({ success: false, error: error.message }, 500);
+      // Bad client input (validation failures, malformed JSON bodies) is a 400
+      const status = error instanceof ValidationError || error instanceof SyntaxError ? 400 : 500;
+      return this.jsonResponse({ success: false, error: error.message }, status);
     }
   }
 
   private async listTables(): Promise<Response> {
     const tables = await this.dbManager.listTables();
-    return this.jsonResponse({ success: true, data: tables }, 200, { cacheable: true });
+    return this.jsonResponse({ success: true, data: tables });
   }
 
   private async getTableSchema(tableName: string): Promise<Response> {
     const schema = await this.dbManager.getTableSchema(tableName);
-    return this.jsonResponse({ success: true, data: schema }, 200, { cacheable: true });
+    return this.jsonResponse({ success: true, data: schema });
   }
 
   private async executeQuery(request: Request): Promise<Response> {
@@ -203,68 +205,16 @@ export class Router {
   private async createTable(request: Request): Promise<Response> {
     const body = await request.json<{ sql: string }>();
 
-    // SECURITY: Validate CREATE TABLE statement
-    if (!body.sql || typeof body.sql !== 'string') {
-      return this.jsonResponse({ success: false, error: 'Invalid SQL: must be a non-empty string' }, 400);
-    }
-
-    const trimmed = body.sql.trim().toUpperCase();
-
-    // Only allow CREATE TABLE statements
-    if (!trimmed.startsWith('CREATE TABLE')) {
-      return this.jsonResponse({ success: false, error: 'Only CREATE TABLE statements are allowed' }, 400);
-    }
-
-    // Check for multiple statements (semicolons outside of quoted strings)
-    const statements = body.sql.split(';').filter(s => s.trim());
-    if (statements.length > 1) {
-      return this.jsonResponse({ success: false, error: 'Multiple SQL statements not allowed' }, 400);
-    }
-
-    // Remove quoted identifiers and string literals to check for dangerous patterns
-    // This allows keywords like "update", "delete" when used as properly quoted column names
-    let sqlWithoutQuotedContent = body.sql
-      .replace(/"[^"]*"/g, '""')  // Remove double-quoted identifiers
-      .replace(/'[^']*'/g, "''")  // Remove single-quoted string literals
-      .replace(/`[^`]*`/g, '``')  // Remove backtick-quoted identifiers
-      .toUpperCase();
-
-    // Remove foreign key constraint clauses (ON DELETE/UPDATE) before checking for dangerous keywords
-    // These are legitimate parts of FOREIGN KEY syntax, not dangerous SQL commands
-    sqlWithoutQuotedContent = sqlWithoutQuotedContent
-      .replace(/\bON\s+DELETE\s+(CASCADE|RESTRICT|SET\s+NULL|SET\s+DEFAULT|NO\s+ACTION)/g, '')
-      .replace(/\bON\s+UPDATE\s+(CASCADE|RESTRICT|SET\s+NULL|SET\s+DEFAULT|NO\s+ACTION)/g, '');
-
-    // Check for dangerous keywords that shouldn't appear outside of quoted identifiers
-    // These indicate actual SQL operations, not column names
-    const dangerousInCreateTable = ['DROP', 'DELETE', 'INSERT', 'UPDATE', 'EXEC', 'EXECUTE', 'ALTER', 'ATTACH', 'DETACH'];
-    for (const keyword of dangerousInCreateTable) {
-      // Use word boundary regex to match whole words only
-      const keywordPattern = new RegExp(`\\b${keyword}\\b`);
-      if (keywordPattern.test(sqlWithoutQuotedContent)) {
-        return this.jsonResponse({ success: false, error: `CREATE TABLE statement cannot contain SQL command: ${keyword}` }, 400);
-      }
-    }
-
-    // Check for SQL injection patterns
-    if (/--/.test(body.sql) || /\/\*/.test(body.sql)) {
-      return this.jsonResponse({ success: false, error: 'SQL comments are not allowed in CREATE TABLE statements' }, 400);
-    }
+    // SECURITY: only a single CREATE TABLE statement is accepted
+    validateCreateTableStatement(body.sql);
 
     const result = await this.dbManager.createTable(body.sql);
-
-    // Invalidate tables cache after creating table
-    this.dbManager.invalidateTablesCache();
 
     return this.jsonResponse({ success: true, data: result });
   }
 
   private async dropTable(tableName: string): Promise<Response> {
     const result = await this.dbManager.dropTable(tableName);
-
-    // Invalidate both schema and tables cache after dropping table
-    this.dbManager.invalidateSchemaCache(tableName);
-    this.dbManager.invalidateTablesCache();
 
     return this.jsonResponse({ success: true, data: result });
   }
@@ -329,14 +279,9 @@ export class Router {
   private async createKey(request: Request): Promise<Response> {
     const body = await request.json<{ name: string; description?: string }>();
 
-    // Check if this is first-time setup (no authentication header)
-    const authHeader = request.headers.get('Authorization');
-    if (!authHeader) {
-      // Only allow if no keys exist yet
-      const hasKeys = await hasAnyApiKeys(this.env);
-      if (hasKeys) {
-        return this.jsonResponse({ success: false, error: 'Unauthorized' }, 401);
-      }
+    // Authorization (a valid key, or first-time setup with no keys yet) is enforced in index.ts
+    if (!body?.name || typeof body.name !== 'string' || !body.name.trim()) {
+      return this.jsonResponse({ success: false, error: 'Key name is required' }, 400);
     }
 
     const keyData = await createApiKey(this.env, body.name, body.description);
@@ -363,17 +308,11 @@ export class Router {
 
     const result = await this.dbManager.addColumn(tableName, body.columnName, body.columnType, body.constraints);
 
-    // Invalidate schema cache after modifying table structure
-    this.dbManager.invalidateSchemaCache(tableName);
-
     return this.jsonResponse({ success: true, data: result });
   }
 
   private async dropColumn(tableName: string, columnName: string): Promise<Response> {
     const result = await this.dbManager.dropColumn(tableName, columnName);
-
-    // Invalidate schema cache after modifying table structure
-    this.dbManager.invalidateSchemaCache(tableName);
 
     return this.jsonResponse({ success: true, data: result });
   }
@@ -386,9 +325,6 @@ export class Router {
     }
 
     const result = await this.dbManager.renameColumn(tableName, oldColumnName, body.newColumnName);
-
-    // Invalidate schema cache after modifying table structure
-    this.dbManager.invalidateSchemaCache(tableName);
 
     return this.jsonResponse({ success: true, data: result });
   }
@@ -407,7 +343,7 @@ export class Router {
   // Index management methods
   private async listIndexes(tableName: string): Promise<Response> {
     const indexes = await this.dbManager.listIndexes(tableName);
-    return this.jsonResponse({ success: true, data: indexes }, 200, { cacheable: true });
+    return this.jsonResponse({ success: true, data: indexes });
   }
 
   private async getIndexColumns(indexName: string): Promise<Response> {
@@ -435,22 +371,15 @@ export class Router {
     return this.jsonResponse({ success: true, data: result });
   }
 
-  private jsonResponse<T>(data: ApiResponse<T>, status: number = 200, options?: { cacheable?: boolean }): Response {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-
-    // Add cache headers for cacheable responses (e.g., table schema, list tables)
-    if (options?.cacheable) {
-      headers['Cache-Control'] = 'public, max-age=300'; // 5 minutes
-      headers['Vary'] = 'Accept-Encoding';
-    } else {
-      headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
-    }
-
-    return new Response(safeJsonStringify(data), {  // Removed indentation for smaller payload
+  private jsonResponse<T>(data: ApiResponse<T>, status: number = 200): Response {
+    return new Response(safeJsonStringify(data), {
       status,
-      headers,
+      headers: {
+        'Content-Type': 'application/json',
+        // Every API response depends on the caller's API key and on live data:
+        // never let browsers or shared caches store it
+        'Cache-Control': 'no-store',
+      },
     });
   }
 }

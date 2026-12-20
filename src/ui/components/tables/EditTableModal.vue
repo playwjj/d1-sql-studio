@@ -108,7 +108,7 @@ import {
 import { Trash2 } from '@lucide/vue';
 import { useAuthStore } from '@/stores/auth';
 import { useNotificationStore } from '@/stores/notification';
-import { useTableSchema } from '@/composables/useTableSchema';
+import { useTableSchema, clearSchemaCache } from '@/composables/useTableSchema';
 import type { ColumnInfo, IndexWithColumns } from '@/types';
 
 const props = defineProps<{ tableName: string }>();
@@ -120,7 +120,13 @@ const notif = useNotificationStore();
 const activeTab = ref('columns');
 
 // Schema
-const { schema, loading: schemaLoading } = useTableSchema(authStore.apiClient, props.tableName);
+const { schema, loading: schemaLoading, invalidate: reloadSchema } = useTableSchema(authStore.apiClient, props.tableName);
+
+// After a structural change, drop every cached schema (other views share the cache) and reload ours
+function onSchemaChanged() {
+  clearSchemaCache();
+  reloadSchema(props.tableName);
+}
 
 // Column columns
 const columnColumns: DataTableColumns<ColumnInfo> = [
@@ -162,6 +168,7 @@ async function handleAddColumn() {
     if (res.success !== false) {
       notif.showToast({ message: 'Column added', type: 'success' });
       addForm.value = { columnName: '', columnType: 'TEXT', constraints: '' };
+      onSchemaChanged();
       emit('success');
     } else { addError.value = res.error ?? 'Failed'; }
   } catch (e) { addError.value = e instanceof Error ? e.message : 'Failed'; }
@@ -173,7 +180,7 @@ async function handleDropColumn(colName: string) {
   if (!ok) return;
   try {
     const res = await authStore.apiClient.dropColumn(props.tableName, colName);
-    if (res.success !== false) { notif.showToast({ message: 'Column dropped', type: 'success' }); emit('success'); }
+    if (res.success !== false) { notif.showToast({ message: 'Column dropped', type: 'success' }); onSchemaChanged(); emit('success'); }
     else { notif.showToast({ message: res.error ?? 'Failed', type: 'error' }); }
   } catch { notif.showToast({ message: 'Failed', type: 'error' }); }
 }
@@ -191,7 +198,7 @@ async function handleRenameTable() {
   renameLoading.value = true;
   try {
     const res = await authStore.apiClient.renameTable(props.tableName, renameForm.value.newName.trim());
-    if (res.success !== false) { notif.showToast({ message: 'Table renamed', type: 'success' }); emit('success'); show.value = false; }
+    if (res.success !== false) { notif.showToast({ message: 'Table renamed', type: 'success' }); clearSchemaCache(); emit('success'); show.value = false; }
     else { renameError.value = res.error ?? 'Failed'; }
   } catch (e) { renameError.value = e instanceof Error ? e.message : 'Failed'; }
   finally { renameLoading.value = false; }
@@ -202,7 +209,7 @@ async function handleRenameColumn() {
   renameColLoading.value = true;
   try {
     const res = await authStore.apiClient.renameColumn(props.tableName, renameColForm.value.oldName, renameColForm.value.newName.trim());
-    if (res.success !== false) { notif.showToast({ message: 'Column renamed', type: 'success' }); emit('success'); }
+    if (res.success !== false) { notif.showToast({ message: 'Column renamed', type: 'success' }); onSchemaChanged(); emit('success'); }
     else { renameError.value = res.error ?? 'Failed'; }
   } catch (e) { renameError.value = e instanceof Error ? e.message : 'Failed'; }
   finally { renameColLoading.value = false; }

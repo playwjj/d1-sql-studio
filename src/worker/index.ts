@@ -1,6 +1,7 @@
 import { Env } from './types';
 import { authenticate, corsHeaders } from './auth';
 import { Router } from './router';
+import { hasAnyApiKeys } from './apikeys';
 import { safeJsonStringify } from './utils';
 
 export default {
@@ -13,15 +14,20 @@ export default {
 
     if (url.pathname.startsWith('/api/')) {
       const isKeysStatusCheck = url.pathname === '/api/keys/status' && request.method === 'GET';
-      const isFirstKeyCreation = url.pathname === '/api/keys' && request.method === 'POST';
+      const isKeyCreation = url.pathname === '/api/keys' && request.method === 'POST';
 
-      if (!isKeysStatusCheck && !isFirstKeyCreation) {
+      // Creating a key without credentials is only allowed for first-time setup,
+      // i.e. while no key exists yet. Any other request needs a valid key; the
+      // mere presence of an Authorization header is not enough.
+      const isFirstTimeSetup = isKeyCreation && !(await hasAnyApiKeys(env));
+
+      if (!isKeysStatusCheck && !isFirstTimeSetup) {
         if (!(await authenticate(request, env))) {
           return new Response(
             safeJsonStringify({ success: false, error: 'Unauthorized' }),
             {
               status: 401,
-              headers: { 'Content-Type': 'application/json', ...corsHeaders(request) },
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders(request) },
             }
           );
         }
