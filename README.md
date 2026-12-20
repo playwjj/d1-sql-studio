@@ -78,6 +78,8 @@ D1 SQL Studio bridges that gap with a single, self-hosted Worker that exposes yo
 
 ## 📦 Installation
 
+Requires **Node.js 22.19 or later** (needed by Wrangler 4).
+
 ```bash
 npm install
 ```
@@ -193,7 +195,7 @@ database_id = "your-database-id-here"
 #### 2. Create KV Namespace for API Keys
 
 ```bash
-npx wrangler kv:namespace create "API_KEYS"
+npx wrangler kv namespace create "API_KEYS"
 ```
 
 Copy the `id` and update `wrangler.toml`:
@@ -472,7 +474,7 @@ POST /api/keys
 
 ### First-Time Setup Screen Not Appearing
 
-1. Create KV namespace: `npx wrangler kv:namespace create "API_KEYS"`
+1. Create KV namespace: `npx wrangler kv namespace create "API_KEYS"`
 2. Update `wrangler.toml` with namespace ID
 3. Redeploy and clear browser cache
 

@@ -44,6 +44,9 @@
     "typescript": "^5.3.3",
     "vite": "^5.0.11",
     "vitest": "^3.2.7",
-    "wrangler": "^3.22.0"
+    "wrangler": "^4.176.0"
+  },
+  "engines": {
+    "node": ">=22.19.0"
   }
 }
