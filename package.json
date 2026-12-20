@@ -10,7 +10,8 @@
     "build:ui": "vite build",
     "build:worker": "tsc --project tsconfig.worker.json",
     "preview": "vite preview",
-    "deploy": "npm run build:ui && wrangler deploy"
+    "deploy": "npm run build:ui && wrangler deploy",
+    "test": "vitest run"
   },
   "keywords": [
     "cloudflare",
@@ -42,6 +43,7 @@
     "@vitejs/plugin-vue": "^6.0.7",
     "typescript": "^5.3.3",
     "vite": "^5.0.11",
+    "vitest": "^3.2.7",
     "wrangler": "^3.22.0"
   }
 }
