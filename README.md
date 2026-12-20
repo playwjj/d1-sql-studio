@@ -1,5 +1,7 @@
 # D1 SQL Studio
 
+**English** | [简体中文](README.zh-CN.md)
+
 A management UI and REST API gateway for Cloudflare D1 — bringing your edge database to the outside world, built with **Vue 3 + Naive UI + TypeScript + Vite**.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
@@ -128,6 +130,8 @@ database_id = "your-database-id-here"
 3. Add D1 binding: Variable name = `DB`, select/create your database
 4. Save and wait a few seconds
 
+> With Wrangler 4, `wrangler d1` and `wrangler kv` data commands act on local data by default; add `--remote` to act on the deployed resources.
+
 ### API Keys Setup
 
 API keys are managed through the UI and stored in Cloudflare KV.
@@ -152,7 +156,7 @@ Every key has a role and, optionally, a list of tables it may use.
 | `readonly` | Read rows; read-only raw SQL (`SELECT`/`WITH`/`VALUES`/`EXPLAIN`, introspection `PRAGMA`s) |
 
 - **Tables:** a non-admin key can be limited to specific tables. Other tables are hidden from `GET /api/tables` and refused with `403` everywhere else. Admin keys always cover all tables.
-- **Raw SQL with a table list:** `/api/query` cannot be reliably limited to tables, so keys limited to specific tables cannot use it. They use the table and join endpoints; joins for such keys may not contain subqueries, `UNION`, or `IN table`.
+- **Raw SQL with a table list:** `/api/query` and `/api/batch` cannot be reliably limited to tables, so keys limited to specific tables cannot use them. They use the table and join endpoints; joins for such keys may not contain subqueries, `UNION`, or `IN table`.
 - **Existing keys** created before roles existed are treated as `admin`.
 - The last admin key cannot be deleted.
 - A valid key without the needed permission gets `403 Forbidden`; an invalid key gets `401`.
@@ -233,7 +237,8 @@ d1-sql-studio/
 │   │   ├── db.ts               # D1 database operations
 │   │   ├── auth.ts             # Authentication
 │   │   ├── apikeys.ts          # API key management (KV)
-│   │   ├── security.ts         # Security validation
+│   │   ├── permissions.ts      # Key roles and per-table access
+│   │   ├── security.ts         # SQL lexing and validation
 │   │   └── types.ts            # TypeScript types
 │   └── ui/                      # Frontend (Vue 3 SPA)
 │       ├── main.ts             # App entry point
@@ -279,12 +284,14 @@ d1-sql-studio/
 │           ├── exportUtils.ts  # CSV / JSON / SQL export
 │           ├── queryHistory.ts # localStorage query history
 │           └── utils.ts
+├── test/                        # Worker unit tests (vitest)
 ├── public/                      # Static assets
 ├── dist/                        # Build output
 ├── index.html                  # HTML template
 ├── vite.config.ts              # Vite configuration
 ├── tsconfig.json               # TypeScript config (UI)
 ├── tsconfig.worker.json        # TypeScript config (Worker)
+├── vitest.config.ts            # Test config
 ├── wrangler.toml               # Cloudflare Workers config
 └── package.json
 ```
@@ -412,10 +419,18 @@ DELETE /api/tables/:tableName/rows/:id  # Delete row
 ### Column Management
 
 ```bash
-POST   /api/tables/:tableName/columns/:columnName   # Add column
-PUT    /api/tables/:tableName/columns/:columnName   # Rename column
-DELETE /api/tables/:tableName/columns/:columnName   # Drop column
-PUT    /api/tables/:tableName/rename                # Rename table
+POST   /api/tables/:tableName/columns               # Add column (admin)
+PUT    /api/tables/:tableName/columns/:columnName   # Rename column (admin) — body: { newColumnName }
+DELETE /api/tables/:tableName/columns/:columnName   # Drop column (admin)
+PUT    /api/tables/:tableName/rename                # Rename table (admin) — body: { newTableName }
+```
+
+```bash
+# Add a column. columnType: INTEGER | TEXT | REAL | BLOB | NUMERIC, optionally sized, e.g. NUMERIC(10,2)
+# constraints (optional): NOT NULL, NULL, UNIQUE, DEFAULT <literal>, COLLATE BINARY|NOCASE|RTRIM,
+#                         REFERENCES table[(column)] [ON DELETE|UPDATE action]
+POST /api/tables/users/columns
+{ "columnName": "status", "columnType": "TEXT", "constraints": "NOT NULL DEFAULT 'active'" }
 ```
 
 ### Index Management
